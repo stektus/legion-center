@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["crates/legion-hal", "crates/legion-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/stektus/legion-center"
+
+[workspace.dependencies]
+legion-hal = { path = "crates/legion-hal" }

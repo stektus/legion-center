@@ -1,0 +1,7 @@
+/target
+**/*.rs.bk
+*.pdb
+
+# local experiments and captured hardware dumps
+/scratch
+*.log

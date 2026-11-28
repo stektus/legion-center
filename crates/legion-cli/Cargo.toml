@@ -1,0 +1,14 @@
+[package]
+name = "legion-cli"
+description = "Command line front end for legion-center"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "legionc"
+path = "src/main.rs"
+
+[dependencies]
+legion-hal.workspace = true
