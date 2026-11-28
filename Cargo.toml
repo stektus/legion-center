@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/legion-hal", "crates/legion-cli"]
+members = [
+    "crates/legion-hal",
+    "crates/legion-apply",
+    "crates/legion-verify",
+    "crates/legion-cli",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,3 +16,5 @@ repository = "https://github.com/stektus/legion-center"
 
 [workspace.dependencies]
 legion-hal = { path = "crates/legion-hal" }
+legion-apply = { path = "crates/legion-apply" }
+legion-verify = { path = "crates/legion-verify" }

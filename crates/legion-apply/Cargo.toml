@@ -1,0 +1,10 @@
+[package]
+name = "legion-apply"
+description = "Applies power limits, clamped to what the firmware itself declares"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+legion-hal.workspace = true

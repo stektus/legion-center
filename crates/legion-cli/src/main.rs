@@ -20,6 +20,9 @@ fn main() {
                 .unwrap_or(10);
             watch(secs);
         }
+        "bounds" => bounds_cmd(),
+        "set" => apply_cmd(&args, false),
+        "test" => apply_cmd(&args, true),
         "-h" | "--help" | "help" => usage(),
         other => {
             eprintln!("unknown command: {other}\n");
@@ -34,8 +37,12 @@ fn usage() {
     println!();
     println!("  legionc report        what the machine is configured to do");
     println!("  legionc watch [secs]  what it actually does, sampled once a second");
+    println!("  legionc bounds        the limits this machine declares as safe");
+    println!("  legionc test  --pl1 W --pl2 W [-s secs]   apply, measure, restore");
+    println!("  legionc set   --pl1 W --pl2 W [--verify]  apply and keep");
     println!();
-    println!("`watch` needs root for the energy counter and the limit-reason register.");
+    println!("`test` always puts the old values back. `set` keeps them until reboot.");
+    println!("Writing and measuring need root. Add --battery to allow it off mains.");
 }
 
 fn w(uw: Option<u64>) -> String {
@@ -319,4 +326,208 @@ fn watch(secs: u64) {
         );
         let _ = std::io::stdout().flush();
     }
+}
+
+// ---------------------------------------------------------------- apply/test
+
+struct Args {
+    pl1: Option<f64>,
+    pl2: Option<f64>,
+    seconds: u64,
+    allow_battery: bool,
+    verify: bool,
+}
+
+fn parse_args(args: &[String]) -> Result<Args, String> {
+    let mut a = Args {
+        pl1: None,
+        pl2: None,
+        seconds: 30,
+        allow_battery: false,
+        verify: false,
+    };
+    let mut it = args.iter().skip(1);
+    while let Some(flag) = it.next() {
+        let mut value = || {
+            it.next()
+                .ok_or_else(|| format!("{flag} needs a value"))
+                .and_then(|v| v.parse::<f64>().map_err(|e| format!("{flag}: {e}")))
+        };
+        match flag.as_str() {
+            "--pl1" => a.pl1 = Some(value()?),
+            "--pl2" => a.pl2 = Some(value()?),
+            "--seconds" | "-s" => a.seconds = value()? as u64,
+            "--battery" => a.allow_battery = true,
+            "--verify" => a.verify = true,
+            other => return Err(format!("unknown option {other}")),
+        }
+    }
+    Ok(a)
+}
+
+fn show_bounds(bounds: &legion_hal::bounds::PowerBounds) {
+    let line = |label: &str, b: &Option<legion_hal::bounds::Bound>| match b {
+        Some(b) => println!("  {label:<10} {:>6.0} W   from {}", b.watts, b.source),
+        None => println!("  {label:<10}      ?   not declared by this machine"),
+    };
+    println!("DECLARED BOUNDS");
+    line("PL1 min", &bounds.pl1_min);
+    line("PL1 max", &bounds.pl1_max);
+    line("PL2 min", &bounds.pl2_min);
+    line("PL2 max", &bounds.pl2_max);
+}
+
+fn bounds_cmd() {
+    let fw = legion_hal::firmware::FirmwareAttributes::read();
+    show_bounds(&legion_hal::bounds::PowerBounds::read(&fw));
+}
+
+/// Restores limits when it goes out of scope, including on an early return.
+struct RestoreGuard<'a> {
+    applier: &'a legion_apply::Applier,
+    before: legion_apply::Limits,
+    armed: bool,
+}
+
+impl Drop for RestoreGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        match self.applier.restore(&self.before) {
+            Ok(after) => println!("restored: {after}"),
+            Err(e) => eprintln!("WARNING: could not restore limits: {e}\nreboot clears them"),
+        }
+    }
+}
+
+fn apply_cmd(args: &[String], revert: bool) {
+    let a = match parse_args(args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    if a.pl1.is_none() && a.pl2.is_none() {
+        eprintln!("nothing to do: pass --pl1 and/or --pl2 in watts");
+        std::process::exit(2);
+    }
+
+    let applier = match legion_apply::Applier::new() {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    let fw = legion_hal::firmware::FirmwareAttributes::read();
+    let bounds = legion_hal::bounds::PowerBounds::read(&fw);
+
+    let before = applier.read();
+    println!("zone     {}", applier.zone_id());
+    println!("before   {before}");
+
+    let plan = applier.plan(
+        legion_apply::Request {
+            pl1_w: a.pl1,
+            pl2_w: a.pl2,
+        },
+        &bounds,
+    );
+    for note in &plan.notes {
+        println!("note     {note}");
+    }
+
+    let after = match applier.apply(&plan, a.allow_battery) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    println!("after    {after}");
+    if legion_apply::accepted(&plan, &after) {
+        println!("result   firmware accepted the values");
+    } else {
+        println!("result   firmware did NOT take the values; it is overriding them");
+    }
+
+    let mut guard = RestoreGuard {
+        applier: &applier,
+        before,
+        armed: revert,
+    };
+
+    if a.verify || revert {
+        println!();
+        verify_cmd(a.seconds);
+    }
+    guard.armed = revert;
+}
+
+fn verify_cmd(seconds: u64) {
+    let cfg = legion_verify::Config {
+        seconds,
+        ..Default::default()
+    };
+    println!(
+        "loading {} threads with {} for {}s",
+        cfg.threads,
+        legion_verify::load::kind(),
+        cfg.seconds
+    );
+    println!(
+        "{:>5}  {:>7}  {:>8}  {:>6}  {:>12}  limited by",
+        "s", "watts", "avg MHz", "temp", "fans"
+    );
+    let report = match legion_verify::run(&cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("measurement failed: {e} (run as root)");
+            return;
+        }
+    };
+    for s in &report.samples {
+        println!(
+            "{:>5.0}  {:>7.1}  {:>8}  {:>6}  {:>12}  {}",
+            s.at_s,
+            s.watts,
+            s.mhz
+                .map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| "-".into()),
+            s.temp_c
+                .map(|v| format!("{v:.0} C"))
+                .unwrap_or_else(|| "-".into()),
+            if s.fans.is_empty() {
+                "-".to_string()
+            } else {
+                s.fans
+                    .iter()
+                    .map(|f| f.to_string())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            },
+            if s.causes.is_empty() {
+                "-".to_string()
+            } else {
+                s.causes.join(", ")
+            }
+        );
+    }
+    println!();
+    println!(
+        "steady   {:.1} W   {}   peak {:.1} W   hottest {}",
+        report.steady_watts,
+        report
+            .steady_mhz
+            .map(|v| format!("{v:.0} MHz"))
+            .unwrap_or_else(|| "-".into()),
+        report.peak_watts,
+        report
+            .max_temp_c
+            .map(|v| format!("{v:.0} C"))
+            .unwrap_or_else(|| "-".into())
+    );
+    println!("verdict  {}", report.verdict());
 }

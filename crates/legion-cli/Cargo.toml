@@ -12,3 +12,5 @@ path = "src/main.rs"
 
 [dependencies]
 legion-hal.workspace = true
+legion-apply.workspace = true
+legion-verify.workspace = true

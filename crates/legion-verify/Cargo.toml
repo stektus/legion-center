@@ -1,0 +1,10 @@
+[package]
+name = "legion-verify"
+description = "Loads the CPU and measures what the machine actually does"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+legion-hal.workspace = true

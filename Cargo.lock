@@ -3,12 +3,28 @@
 version = 3
 
 [[package]]
-name = "legion-cli"
+name = "legion-apply"
 version = "0.1.0"
 dependencies = [
  "legion-hal",
 ]
 
 [[package]]
+name = "legion-cli"
+version = "0.1.0"
+dependencies = [
+ "legion-apply",
+ "legion-hal",
+ "legion-verify",
+]
+
+[[package]]
 name = "legion-hal"
 version = "0.1.0"
+
+[[package]]
+name = "legion-verify"
+version = "0.1.0"
+dependencies = [
+ "legion-hal",
+]
