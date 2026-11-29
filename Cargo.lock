@@ -1109,6 +1109,7 @@ name = "legion-cli"
 version = "0.1.0"
 dependencies = [
  "legion-apply",
+ "legion-config",
  "legion-hal",
  "legion-verify",
 ]

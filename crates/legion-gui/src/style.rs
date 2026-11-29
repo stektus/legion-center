@@ -3,7 +3,7 @@
 //! machine itself — blue, white, red — so the window and the hardware agree.
 
 use iced::theme::Palette;
-use iced::widget::{button, container, progress_bar};
+use iced::widget::{button, container, progress_bar, slider};
 use iced::{Background, Border, Color, Font, Theme};
 
 pub const BG: Color = Color::from_rgb8(0x0c, 0x0d, 0x10);
@@ -135,5 +135,50 @@ pub fn heat(value: f64, limit: f64) -> Color {
         WARN
     } else {
         GOOD
+    }
+}
+
+/// The one strong action on a page.
+pub fn primary(_: &Theme, status: button::Status) -> button::Style {
+    let base = match status {
+        button::Status::Hovered | button::Status::Pressed => Color::from_rgb8(0xf0, 0x3a, 0x3a),
+        button::Status::Disabled => LINE,
+        button::Status::Active => PERFORMANCE,
+    };
+    button::Style {
+        background: Some(Background::Color(base)),
+        text_color: if matches!(status, button::Status::Disabled) {
+            FAINT
+        } else {
+            TEXT
+        },
+        border: Border {
+            radius: 999.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+pub fn slider_style(_: &Theme, status: slider::Status) -> slider::Style {
+    let handle = match status {
+        slider::Status::Active => TEXT,
+        slider::Status::Hovered | slider::Status::Dragged => Color::WHITE,
+    };
+    slider::Style {
+        rail: slider::Rail {
+            backgrounds: (Background::Color(TEXT), Background::Color(LINE)),
+            width: 4.0,
+            border: Border {
+                radius: 999.0.into(),
+                ..Default::default()
+            },
+        },
+        handle: slider::Handle {
+            shape: slider::HandleShape::Circle { radius: 8.0 },
+            background: Background::Color(handle),
+            border_width: 2.0,
+            border_color: BG,
+        },
     }
 }

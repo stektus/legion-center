@@ -8,15 +8,25 @@
 //! It runs as the ordinary user. Switching mode goes through
 //! power-profiles-daemon, which allows that without a password; legiond then
 //! applies the limits for the new mode, exactly as when Fn+Q is pressed.
-//! Changing the charging policy needs root and is done through pkexec.
+//! Changing the charging policy, the limits or the fans needs root and goes
+//! through pkexec, which `legionc` then checks against the firmware's bounds.
 
 mod data;
 mod style;
+mod tune;
 
 use data::{Gpu, Live, Machine};
-use iced::widget::{button, column, container, progress_bar, row, space, text};
+use iced::widget::{button, column, container, progress_bar, row, scrollable, space, text};
 use iced::{Alignment, Color, Element, Length, Subscription, Task};
+use std::io::Write;
+use std::sync::mpsc;
 use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Overview,
+    Tune,
+}
 
 /// (platform profile name, label, power-profiles-daemon name, colour, hint)
 const MODES: [(&str, &str, &str, Color, &str); 3] = [
@@ -58,6 +68,13 @@ struct App {
     live: Live,
     ticks: u64,
     note: Option<String>,
+    page: Page,
+    bounds: tune::Bounds,
+    draft: tune::Draft,
+    /// Outcome of the last Apply: (succeeded, what to say).
+    status: Option<(bool, String)>,
+    /// Set while pkexec and legionc run; the answer arrives here.
+    applying: Option<mpsc::Receiver<(bool, String)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -65,15 +82,77 @@ enum Message {
     Tick,
     SetMode(&'static str),
     SetCharge(&'static str),
+    ShowPage(Page),
+    Pl1(usize, f64),
+    Pl2(usize, f64),
+    Fan(tune::FanChoice),
+    Point(usize, f64),
+    Apply,
+    Revert,
 }
 
 fn boot() -> App {
+    let bounds = tune::Bounds::read();
     App {
         machine: Machine::read(),
         live: data::read_live(true, &Gpu::Absent),
         ticks: 0,
         note: None,
+        // `legion-center --tune` opens straight on the Tune page.
+        page: if std::env::args().any(|a| a == "--tune") {
+            Page::Tune
+        } else {
+            Page::Overview
+        },
+        draft: tune::Draft::load(&bounds),
+        bounds,
+        status: None,
+        applying: None,
     }
+}
+
+/// Installs a configuration through `pkexec legionc config import -`, in a
+/// thread, so the window keeps drawing while the password dialog is open.
+fn install_config(text: String) -> mpsc::Receiver<(bool, String)> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let child = std::process::Command::new("pkexec")
+            .args(["/usr/bin/legionc", "config", "import", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn();
+        let result = match child {
+            Err(e) => (false, format!("could not start pkexec: {e}")),
+            Ok(mut child) => {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                match child.wait_with_output() {
+                    Err(e) => (false, format!("pkexec failed: {e}")),
+                    Ok(out) => {
+                        let said = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+                        match out.status.code() {
+                            Some(0) => {
+                                (true, "Applied — legiond picked up the new settings".into())
+                            }
+                            // pkexec: 126 dismissed, 127 not authorised.
+                            Some(126) => {
+                                (false, "Not applied: authentication was cancelled".into())
+                            }
+                            Some(127) => (false, "Not applied: not authorised".into()),
+                            _ => {
+                                let err = said(&out.stderr);
+                                (false, format!("Not applied: {}", err.replace('\n', " ")))
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let _ = tx.send(result);
+    });
+    rx
 }
 
 /// Starts a program without waiting for it; a thread reaps it when it ends.
@@ -96,6 +175,32 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             // nvidia-smi costs a process start; once every two seconds is enough.
             let ask_gpu = app.ticks % 2 == 0;
             app.live = data::read_live(ask_gpu, &app.live.gpu);
+            if let Some(rx) = &app.applying {
+                if let Ok((ok, said)) = rx.try_recv() {
+                    app.applying = None;
+                    if ok {
+                        // Start again from what is now installed.
+                        app.draft = tune::Draft::load(&app.bounds);
+                        app.machine = Machine::read();
+                    }
+                    app.status = Some((ok, said));
+                }
+            }
+        }
+        Message::ShowPage(p) => app.page = p,
+        Message::Pl1(i, v) => app.draft.set_pl1(i, v),
+        Message::Pl2(i, v) => app.draft.set_pl2(i, v),
+        Message::Fan(f) => app.draft.set_fan(f),
+        Message::Point(i, v) => app.draft.set_point(i, v, &app.bounds),
+        Message::Revert => {
+            app.draft = tune::Draft::load(&app.bounds);
+            app.status = None;
+        }
+        Message::Apply => {
+            if app.applying.is_none() {
+                app.status = None;
+                app.applying = Some(install_config(app.draft.render()));
+            }
         }
         Message::SetMode(ppd) => {
             app.note = spawn("powerprofilesctl", &["set", ppd]).err();
@@ -172,6 +277,12 @@ fn header(app: &App) -> Element<'_, Message> {
             "legiond is not running — limits are not applied",
         ),
     };
+    let tab = |p: Page, title: &'static str| {
+        button(text(title).size(13).font(style::semibold()))
+            .padding([6, 16])
+            .style(style::chip(app.page == p))
+            .on_press(Message::ShowPage(p))
+    };
     row![
         column![
             text("LEGION CENTER")
@@ -183,6 +294,8 @@ fn header(app: &App) -> Element<'_, Message> {
                 .color(style::MUTED),
         ]
         .spacing(4),
+        space::horizontal(),
+        row![tab(Page::Overview, "Overview"), tab(Page::Tune, "Tune")].spacing(8),
         space::horizontal(),
         row![
             text("●").size(12).color(dot),
@@ -451,15 +564,18 @@ fn battery(app: &App) -> Element<'_, Message> {
 }
 
 fn view(app: &App) -> Element<'_, Message> {
-    let mut page = column![
-        header(app),
-        modes(app),
-        stats(app),
-        insight(app),
-        row![fans(app), battery(app)].spacing(14),
-    ]
-    .spacing(18)
-    .padding(28);
+    let body: Element<'_, Message> = match app.page {
+        Page::Overview => column![
+            modes(app),
+            stats(app),
+            insight(app),
+            row![fans(app), battery(app)].spacing(14),
+        ]
+        .spacing(18)
+        .into(),
+        Page::Tune => tune::view(&app.draft, &app.bounds, &app.status, app.applying.is_some()),
+    };
+    let mut page = column![header(app), body].spacing(18).padding(28);
     if let Some(n) = &app.note {
         page = page.push(text(n.clone()).size(12).color(style::WARN));
     }
@@ -468,7 +584,7 @@ fn view(app: &App) -> Element<'_, Message> {
             .size(11)
             .color(style::FAINT),
     );
-    container(page)
+    container(scrollable(page))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {

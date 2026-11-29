@@ -2,6 +2,7 @@
 //! per hardware mode, fan mode and curve, and charging policy.
 
 pub mod config;
+pub mod edit;
 pub mod fancurve;
 
 pub use config::{Config, FanMode, ModeLimits};

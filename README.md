@@ -26,9 +26,10 @@ Working:
 - Fans: auto, maximum, or a temperature curve held by `legiond`.
 - GPU telemetry, without waking a sleeping GPU.
 - Battery: rapid, standard or conservation charging, and health.
-- `legion-center` — a desktop window with all of the above on one screen.
+- `legion-center` — a desktop window with all of the above on one screen, and
+  a Tune page for the limits and the fan curve.
 
-Planned: fan curve and limit editing from the window, and more models.
+Planned: Arch packaging, per-model profiles.
 
 ## Why not an out-of-tree kernel module
 
@@ -90,6 +91,8 @@ sudo install -Dm644 packaging/legion-center.conf /etc/legion-center.conf
 sudo install -Dm644 packaging/legiond.service /etc/systemd/system/legiond.service
 sudo install -Dm644 packaging/legion-center-modules.conf /etc/modules-load.d/legion-center.conf
 sudo install -Dm644 packaging/legion-center.desktop /usr/share/applications/legion-center.desktop
+sudo install -Dm644 packaging/io.github.stektus.legion-center.policy \
+                    /usr/share/polkit-1/actions/io.github.stektus.legion-center.policy
 sudoedit /etc/legion-center.conf      # your own values, see below
 sudo systemctl daemon-reload
 sudo systemctl enable --now legiond.service
@@ -115,7 +118,7 @@ case AVX2 load on all 32 threads:
 |---|---|---|---|---|
 | 45 / 30 (firmware default) | 30 W | 1450 MHz | 55 C | power limited, 42 C unused |
 | 70 / 100 | 70 W | 2870 MHz | 86 C | power limited |
-| **90 / 120** | **90 W** | **3100 MHz** | **74 C** | **power limited, 15 C spare** |
+| 90 / 120 | 90 W | 3100 MHz | 74 C | power limited, 15 C spare |
 | 110 / 150 | — | — | 97 C in 4 s | thermal, aborted |
 | 135 / 195 | — | — | 97 C in 4 s | thermal, aborted |
 
@@ -124,7 +127,8 @@ keeps re-entering the burst limit, and on the reference machine at 90/120 W the
 package swings between about 70 and 94 C under such a mix, with the firmware
 fans at 3800 rpm. That is normal for an HX part and the thermal trip is never
 touched, but it is hotter than the 30 W firmware default. If that matters,
-lower the burst limit or let `legiond` run a fan curve.
+lower the burst limit or let `legiond` run a fan curve. The shipped
+configuration now uses 90 / 100 W for Performance for that reason.
 
 ## The window
 
@@ -144,6 +148,32 @@ sustained power limit, at 71 C, so cooling is not the constraint.
 - Changing the charging policy asks for your password through pkexec.
 - It draws in software. A GPU renderer could wake the discrete NVIDIA GPU
   just to paint a few numbers.
+
+### Tune
+
+![The Tune page with a fan curve](docs/tune.png)
+
+The Tune page edits the limits of the three Fn+Q modes and the fan mode and
+curve. Every slider's range is what this machine's firmware declares, burst
+cannot be set below sustained, and the curve stays rising with its last point
+pinned to full speed — the same rules `legionc` enforces, so the window never
+offers a value that will be refused. `max-power` and `custom`, which the key
+does not reach, follow Performance.
+
+Apply hands the whole file to `pkexec legionc config import -`, which checks
+it against the firmware's bounds, keeps the previous file as
+`/etc/legion-center.conf.bak`, installs the new one and tells `legiond` to
+re-read it — no restart. The edit replaces only the lines it changes, so
+comments you wrote by hand stay. With the shipped polkit rule you enter your
+password once and are not asked again for a few minutes.
+
+The same from a terminal:
+
+```sh
+legionc config                              # the installed configuration
+legionc config check my.conf                # validate without installing
+sudo legionc config import my.conf          # validate, install, reload legiond
+```
 
 ## Battery
 

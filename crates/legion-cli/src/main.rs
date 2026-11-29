@@ -25,6 +25,7 @@ fn main() {
         "test" => apply_cmd(&args, true),
         "fan" | "fans" => fan_cmd(&args),
         "battery" | "bat" => battery_cmd(&args),
+        "config" => config_cmd(&args),
         "-h" | "--help" | "help" => usage(),
         other => {
             eprintln!("unknown command: {other}\n");
@@ -48,6 +49,9 @@ fn usage() {
     println!("  legionc battery                          charge, health, policy");
     println!("  legionc battery charge fast|standard|long-life");
     println!("  legionc battery usb on|off               power USB while off or asleep");
+    println!("  legionc config [show]                    the installed configuration");
+    println!("  legionc config check FILE|-              validate without installing");
+    println!("  legionc config import FILE|-             validate, install, reload legiond");
     println!();
     println!("A fixed fan speed is NOT overridden by firmware, so `fan test` always");
     println!("returns to auto and drops out at 90 C. For a lasting curve use legiond.");
@@ -874,4 +878,175 @@ fn verify_cmd(seconds: u64) {
             .unwrap_or_else(|| "-".into())
     );
     println!("verdict  {}", report.verdict());
+}
+
+// -------------------------------------------------------------------- config
+
+/// Everything that makes a configuration unsafe or meaningless here. Limits
+/// are checked against what this machine declares, never against constants.
+fn validate(cfg: &legion_config::Config) -> Vec<String> {
+    let mut errors: Vec<String> = cfg.problems.clone();
+    let fw = legion_hal::firmware::FirmwareAttributes::read();
+    let b = legion_hal::bounds::PowerBounds::read(&fw);
+    let within = in_range;
+    for (mode, l) in &cfg.modes {
+        if !within(l.pl1_w, &b.pl1_min, &b.pl1_max) {
+            errors.push(format!(
+                "{mode}: PL1 {:.0} W is outside {}..{} W declared by this machine",
+                l.pl1_w,
+                b.pl1_min
+                    .as_ref()
+                    .map_or("?".into(), |x| format!("{:.0}", x.watts)),
+                b.pl1_max
+                    .as_ref()
+                    .map_or("?".into(), |x| format!("{:.0}", x.watts))
+            ));
+        }
+        if !within(l.pl2_w, &b.pl2_min, &b.pl2_max) {
+            errors.push(format!(
+                "{mode}: PL2 {:.0} W is outside {}..{} W declared by this machine",
+                l.pl2_w,
+                b.pl2_min
+                    .as_ref()
+                    .map_or("?".into(), |x| format!("{:.0}", x.watts)),
+                b.pl2_max
+                    .as_ref()
+                    .map_or("?".into(), |x| format!("{:.0}", x.watts))
+            ));
+        }
+        if l.pl2_w < l.pl1_w {
+            errors.push(format!(
+                "{mode}: burst {:.0} W is below sustained {:.0} W",
+                l.pl2_w, l.pl1_w
+            ));
+        }
+    }
+    if let legion_config::FanMode::Curve(c) = &cfg.fan {
+        match legion_hal::fans::fans().iter().filter_map(|f| f.max).min() {
+            Some(max) => {
+                if let Err(e) = c.check_against(max) {
+                    errors.push(format!("fan curve: {e}"));
+                }
+            }
+            None => errors.push("fan curve: no controllable fans on this machine".into()),
+        }
+    }
+    if let Some(choice) = &cfg.charge {
+        let want = legion_apply::battery::normalise(choice);
+        let offered = legion_hal::battery::battery()
+            .map(|b| b.charge_types)
+            .unwrap_or_default();
+        if !offered.iter().any(|c| c == &want) {
+            errors.push(format!(
+                "charge: '{choice}' is not offered here ({})",
+                offered.join(", ")
+            ));
+        }
+    }
+    errors
+}
+
+/// Whether `v` lies within the bounds, where a missing bound does not limit.
+fn in_range(
+    v: f64,
+    lo: &Option<legion_hal::bounds::Bound>,
+    hi: &Option<legion_hal::bounds::Bound>,
+) -> bool {
+    let above = match lo {
+        Some(b) => v + 1e-6 >= b.watts,
+        None => true,
+    };
+    let below = match hi {
+        Some(b) => v - 1e-6 <= b.watts,
+        None => true,
+    };
+    above && below
+}
+
+fn read_source(src: &str) -> String {
+    let r = if src == "-" {
+        std::io::read_to_string(std::io::stdin())
+    } else {
+        std::fs::read_to_string(src)
+    };
+    r.unwrap_or_else(|e| {
+        eprintln!("cannot read {src}: {e}");
+        std::process::exit(1);
+    })
+}
+
+/// Asks a running legiond to re-read its configuration.
+fn reload_daemon() {
+    let pid = std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find(|e| {
+            std::fs::read_to_string(e.path().join("comm"))
+                .map(|c| c.trim() == "legiond")
+                .unwrap_or(false)
+        })
+        .and_then(|e| e.file_name().to_str().map(String::from));
+    match pid {
+        Some(pid) => match std::process::Command::new("kill")
+            .args(["-HUP", &pid])
+            .status()
+        {
+            Ok(s) if s.success() => println!("legiond reloaded"),
+            _ => eprintln!("could not signal legiond (pid {pid}); restart it to apply"),
+        },
+        None => println!("legiond is not running; the new configuration applies when it starts"),
+    }
+}
+
+fn config_cmd(args: &[String]) {
+    let path = legion_config::DEFAULT_PATH;
+    match args.get(1).map(String::as_str) {
+        None | Some("show") => match std::fs::read_to_string(path) {
+            Ok(t) => print!("{t}"),
+            Err(e) => {
+                eprintln!("cannot read {path}: {e}");
+                std::process::exit(1);
+            }
+        },
+        Some(cmd @ ("check" | "import")) => {
+            let Some(src) = args.get(2) else {
+                eprintln!("usage: legionc config {cmd} FILE|-");
+                std::process::exit(2);
+            };
+            let text = read_source(src);
+            let cfg = legion_config::Config::parse(&text);
+            let errors = validate(&cfg);
+            if !errors.is_empty() {
+                eprintln!("configuration rejected:");
+                for e in &errors {
+                    eprintln!("  - {e}");
+                }
+                std::process::exit(1);
+            }
+            if cmd == "check" {
+                println!("configuration is valid for this machine");
+                return;
+            }
+            // Keep the previous version, then replace atomically.
+            if std::path::Path::new(path).exists() {
+                if let Err(e) = std::fs::copy(path, format!("{path}.bak")) {
+                    eprintln!("cannot back up {path}: {e}");
+                    std::process::exit(1);
+                }
+            }
+            let tmp = format!("{path}.new");
+            if let Err(e) = std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, path)) {
+                eprintln!("cannot write {path}: {e} (run as root)");
+                let _ = std::fs::remove_file(&tmp);
+                std::process::exit(1);
+            }
+            println!("installed {path} (previous kept as {path}.bak)");
+            reload_daemon();
+        }
+        Some(other) => {
+            eprintln!("unknown config command {other}: use show, check or import");
+            std::process::exit(2);
+        }
+    }
 }

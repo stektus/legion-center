@@ -12,6 +12,14 @@ use legion_hal::{cpu, dmi::Dmi, fans, gpu, profile::Profiles, rapl, thermal};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const STATE_FILE: &str = "/run/legion-center/state";
+
+/// The configuration file the window reads. `LEGION_CENTER_CONFIG` points it
+/// elsewhere, to preview a configuration without installing it; applying
+/// always goes through `legionc`, which writes the real one.
+pub fn config_path() -> String {
+    std::env::var("LEGION_CENTER_CONFIG")
+        .unwrap_or_else(|_| legion_config::DEFAULT_PATH.to_string())
+}
 /// legiond writes every 2 s; anything older than this is not live.
 const STALE_AFTER_S: u64 = 6;
 
@@ -38,7 +46,7 @@ impl Machine {
         Self {
             model,
             cpu,
-            config: Config::load(legion_config::DEFAULT_PATH).ok(),
+            config: Config::load(config_path()).ok(),
         }
     }
 }

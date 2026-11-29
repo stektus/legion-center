@@ -29,14 +29,39 @@ extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
 
+/// Set on SIGHUP, which `legionc config import` and `systemctl reload` send
+/// after the configuration file changes.
+static RELOAD: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_reload(_: libc::c_int) {
+    RELOAD.store(true, Ordering::SeqCst);
+}
+
 /// SIGTERM is how systemd stops the service; SIGINT is Ctrl+C in a terminal.
 /// Either way the fans must not be left at a fixed speed, so both are caught.
+/// SIGHUP means "re-read the configuration".
 fn install_signal_handlers() {
-    let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
-    // Safety: the handler only stores to an atomic, which is signal safe.
+    let stop = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    let reload = on_reload as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    // Safety: the handlers only store to atomics, which is signal safe.
     unsafe {
-        libc::signal(libc::SIGTERM, handler);
-        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, stop);
+        libc::signal(libc::SIGINT, stop);
+        libc::signal(libc::SIGHUP, reload);
+    }
+}
+
+fn apply_charge(cfg: &Config, dry_run: bool) {
+    let Some(choice) = &cfg.charge else {
+        return;
+    };
+    if dry_run {
+        println!("battery: would set charging policy {choice}");
+        return;
+    }
+    match legion_apply::battery::set_charge_type(choice) {
+        Ok(t) => println!("battery: charging policy {t}"),
+        Err(e) => eprintln!("battery: {e}"),
     }
 }
 
@@ -126,7 +151,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let cfg = match Config::load(&opts.config) {
+    let mut cfg = match Config::load(&opts.config) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("cannot read {}: {e}", opts.config);
@@ -166,16 +191,7 @@ fn main() -> ExitCode {
         None => println!("{current}: no limits configured for this mode, leaving it alone"),
     }
 
-    if let Some(choice) = &cfg.charge {
-        if opts.dry_run {
-            println!("battery: would set charging policy {choice}");
-        } else {
-            match legion_apply::battery::set_charge_type(choice) {
-                Ok(t) => println!("battery: charging policy {t}"),
-                Err(e) => eprintln!("battery: {e}"),
-            }
-        }
-    }
+    apply_charge(&cfg, opts.dry_run);
 
     if opts.once {
         // A one-shot run never touches the fans: setting a fixed speed and
@@ -196,6 +212,32 @@ fn main() -> ExitCode {
     loop {
         if STOP.load(Ordering::SeqCst) {
             break;
+        }
+        if RELOAD.swap(false, Ordering::SeqCst) {
+            match Config::load(&opts.config) {
+                Ok(new) => {
+                    for p in &new.problems {
+                        eprintln!("{}: {p}", opts.config);
+                    }
+                    println!("configuration reloaded");
+                    // Hand the fans back before the new governor takes them,
+                    // so a change of fan mode never leaves a stale speed.
+                    fans.release();
+                    fans = FanGovernor::new(new.fan.clone(), opts.dry_run);
+                    if new.charge != cfg.charge {
+                        apply_charge(&new, opts.dry_run);
+                    }
+                    cfg = new;
+                    match cfg.for_mode(&current) {
+                        Some(l) => apply(&applier, &bounds, &current, l, opts.dry_run),
+                        None => println!("{current}: no limits configured, leaving it alone"),
+                    }
+                    fans.tick();
+                }
+                // A broken file must not take down what is working: keep the
+                // old configuration and say why.
+                Err(e) => eprintln!("reload failed, keeping the previous configuration: {e}"),
+            }
         }
         match watcher.wait(wait_ms) {
             Ok(Some(mode)) => {

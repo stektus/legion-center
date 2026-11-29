@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!--
+  Lets the legion-center window change power limits, the fan curve and the
+  charging policy through `pkexec /usr/bin/legionc`.
+
+  The local user at the machine authenticates once and is not asked again for
+  a few minutes (auth_admin_keep). Everyone else always needs an admin
+  password. Every value legionc accepts is still checked against the bounds the
+  firmware declares, and a fan curve must reach full speed by 85 C.
+-->
+<policyconfig>
+  <vendor>legion-center</vendor>
+  <vendor_url>https://github.com/stektus/legion-center</vendor_url>
+  <action id="io.github.stektus.legion-center.configure">
+    <description>Change Legion power limits, fans and charging</description>
+    <message>Authentication is required to change power limits, fan control or charging</message>
+    <icon_name>preferences-system-power</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/legionc</annotate>
+  </action>
+</policyconfig>
