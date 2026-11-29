@@ -1,3 +1,5 @@
+<img src="packaging/legion-center.svg" width="96" alt="">
+
 # legion-center
 
 Power and thermal control for Lenovo Legion laptops on Linux, built on
@@ -111,6 +113,7 @@ sudo install -Dm644 packaging/legiond.service /usr/lib/systemd/system/legiond.se
 sudo install -Dm644 packaging/legion-center.conf /etc/legion-center.conf
 sudo install -Dm644 packaging/legion-center-modules.conf /usr/lib/modules-load.d/legion-center.conf
 sudo install -Dm644 packaging/legion-center.desktop /usr/share/applications/legion-center.desktop
+sudo install -Dm644 packaging/legion-center.svg /usr/share/icons/hicolor/scalable/apps/legion-center.svg
 sudo install -Dm644 packaging/io.github.stektus.legion-center.policy \
                     /usr/share/polkit-1/actions/io.github.stektus.legion-center.policy
 sudo systemctl daemon-reload

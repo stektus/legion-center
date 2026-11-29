@@ -160,22 +160,39 @@ pub fn read_live(ask_gpu: bool, previous_gpu: &Gpu) -> Live {
 }
 
 /// The silicon's reason for holding back, said the way a person would.
-pub fn explain_limit(raw: &str) -> String {
-    if raw.trim().is_empty() {
-        return "Nothing is holding the CPU back".into();
-    }
-    let mut parts = Vec::new();
-    for r in raw.split(", ") {
+///
+/// Power and temperature limits always count. The top turbo ratio and the
+/// electrical (current) limit are different: in a light load a single core
+/// bursts to its top bin and meets exactly those, every few hundred
+/// milliseconds. That is the chip boosting as far as it goes, not something
+/// holding it back, and calling it "held back" at 26 W of a 90 W limit reads as
+/// a fault. They are named only when the package is genuinely busy — above half
+/// of the sustained limit.
+pub fn explain_limit(raw: &str, package_w: Option<f64>, pl1_w: Option<f64>) -> String {
+    let busy = match (package_w, pl1_w) {
+        (Some(w), Some(l)) if l > 0.0 => w >= 0.5 * l,
+        // Without a measurement, do not guess that it is idle.
+        _ => true,
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    let mut at_top_clock = false;
+    for r in raw.split(", ").filter(|r| !r.trim().is_empty()) {
         let p = if r.starts_with("PL1") {
             "the sustained power limit"
         } else if r.starts_with("PL2") {
             "the burst power limit"
         } else if r == "thermal" || r == "PROCHOT" {
             "temperature"
-        } else if r.starts_with("max turbo") {
-            "its maximum turbo clock"
+        } else if r.starts_with("max turbo")
+            || r.starts_with("turbo transition")
+            || (!busy && (r.starts_with("electrical") || r.starts_with("VR")))
+        {
+            at_top_clock = true;
+            continue;
         } else if r.starts_with("electrical") {
             "its electrical limit"
+        } else if r.starts_with("VR") {
+            "its power delivery"
         } else {
             r
         };
@@ -183,5 +200,48 @@ pub fn explain_limit(raw: &str) -> String {
             parts.push(p);
         }
     }
-    format!("Held back by {}", parts.join(" and "))
+    if !parts.is_empty() {
+        format!("Held back by {}", parts.join(" and "))
+    } else if at_top_clock {
+        "Nothing is holding the CPU back — it boosts to its top clock".into()
+    } else {
+        "Nothing is holding the CPU back".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::explain_limit;
+
+    const IDLE: Option<f64> = Some(26.0);
+    const BUSY: Option<f64> = Some(88.0);
+    const PL1: Option<f64> = Some(90.0);
+
+    #[test]
+    fn top_turbo_alone_is_not_a_limit() {
+        assert!(explain_limit("max turbo ratio", BUSY, PL1).starts_with("Nothing is holding"));
+        assert!(explain_limit("", IDLE, PL1).starts_with("Nothing is holding"));
+    }
+
+    #[test]
+    fn electrical_limit_counts_only_under_load() {
+        let raw = "electrical design point / ICCmax";
+        assert!(explain_limit(raw, IDLE, PL1).starts_with("Nothing is holding"));
+        assert_eq!(
+            explain_limit(raw, BUSY, PL1),
+            "Held back by its electrical limit"
+        );
+    }
+
+    #[test]
+    fn power_and_heat_always_count() {
+        assert_eq!(
+            explain_limit("PL1 (sustained power limit), max turbo ratio", IDLE, PL1),
+            "Held back by the sustained power limit"
+        );
+        assert_eq!(
+            explain_limit("thermal, PL2/PL3 (short power limit)", BUSY, PL1),
+            "Held back by temperature and the burst power limit"
+        );
+    }
 }

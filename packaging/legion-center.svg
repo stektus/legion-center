@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- legion-center: a power gauge in the three mode colours of the
+       power-button light (quiet blue, balanced white, performance red). -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1a1d24"/>
+      <stop offset="1" stop-color="#0c0d10"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="248" height="248" rx="58" fill="url(#tile)"/>
+  <rect x="5" y="5" width="246" height="246" rx="57" fill="none" stroke="#2a2e37" stroke-width="2"/>
+  <g fill="none" stroke-width="30" stroke-linecap="butt">
+    <path d="M 36 168 A 92 92 0 0 1 71.4 95.5" stroke="#3f8cff"/>
+    <path d="M 87.7 85.3 A 92 92 0 0 1 168.3 85.3" stroke="#f2f3f5"/>
+    <path d="M 184.6 95.5 A 92 92 0 0 1 220 168" stroke="#e82c2c"/>
+  </g>
+  <line x1="128" y1="168" x2="185.3" y2="127.8" stroke="#f2f3f5" stroke-width="13" stroke-linecap="round"/>
+  <circle cx="128" cy="168" r="18" fill="#f2f3f5"/>
+  <circle cx="128" cy="168" r="7" fill="#111318"/>
+</svg>

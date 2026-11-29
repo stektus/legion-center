@@ -75,6 +75,8 @@ package() {
                  "$pkgdir/usr/share/polkit-1/actions/io.github.stektus.legion-center.policy"
   install -Dm644 packaging/legion-center.desktop \
                  "$pkgdir/usr/share/applications/legion-center.desktop"
+  install -Dm644 packaging/legion-center.svg \
+                 "$pkgdir/usr/share/icons/hicolor/scalable/apps/legion-center.svg"
 
   # Measured on one machine; the install message says to measure your own.
   install -Dm644 packaging/legion-center.conf "$pkgdir/etc/legion-center.conf"

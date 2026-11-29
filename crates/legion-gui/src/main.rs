@@ -395,7 +395,7 @@ fn stats(app: &App) -> Element<'_, Message> {
                     .unwrap_or_else(|| "—".into()),
                 style::TEXT
             ),
-            sub("average of active cores".into()),
+            sub("average while busy".into()),
         ]
         .spacing(8),
     );
@@ -469,7 +469,7 @@ fn insight(app: &App) -> Element<'_, Message> {
             let thermal = m.limited_by.contains("thermal") || m.limited_by.contains("PROCHOT");
             (
                 if thermal { style::WARN } else { style::TEXT },
-                data::explain_limit(&m.limited_by),
+                data::explain_limit(&m.limited_by, m.package_w, app.live.pl1_w),
             )
         }
         None => (
@@ -598,12 +598,30 @@ fn subscription(_: &App) -> Subscription<Message> {
     iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick)
 }
 
+/// Icon for X11 (`_NET_WM_ICON`), generated from packaging/legion-center.svg:
+/// `rsvg-convert -w 64 -h 64 legion-center.svg | magick - -depth 8 rgba:icon-64.rgba`.
+/// Wayland compositors take the icon from the desktop file instead, found by
+/// the application id, which therefore matches `legion-center.desktop`.
+const ICON_RGBA: &[u8] = include_bytes!("../assets/icon-64.rgba");
+
+fn window_settings() -> iced::window::Settings {
+    iced::window::Settings {
+        size: iced::Size::new(1100.0, 720.0),
+        icon: iced::window::icon::from_rgba(ICON_RGBA.to_vec(), 64, 64).ok(),
+        platform_specific: iced::window::settings::PlatformSpecific {
+            application_id: "legion-center".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 fn main() -> iced::Result {
     iced::application(boot, update, view)
         .title("Legion Center")
         .theme(|_: &App| style::theme())
         .subscription(subscription)
         .default_font(style::font())
-        .window_size((1100.0, 720.0))
+        .window(window_settings())
         .run()
 }
