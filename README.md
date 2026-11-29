@@ -21,8 +21,10 @@ Working:
   speed, and the reason the silicon itself gives for limiting.
 - `legionc test` — apply a limit, load the CPU, measure, and always restore.
 - `legiond` — applies per-mode limits and follows the Fn+Q mode switch.
+- Fans: auto, maximum, or a temperature curve held by `legiond`.
+- GPU telemetry, without waking a sleeping GPU.
 
-Planned: fan curves, GPU power, battery thresholds, and a desktop UI in the
+Planned: battery thresholds and a desktop UI in the
 spirit of Lenovo's own — clear, and showing the measured value next to every
 configured one.
 
@@ -114,6 +116,52 @@ case AVX2 load on all 32 threads:
 
 Real workloads draw less than this load, so they run cooler than the table.
 
+## Fans
+
+```sh
+legionc fan                       # speed, and whether firmware or a fixed target is in charge
+sudo legionc fan max              # flat out, until `legionc fan auto`
+sudo legionc fan auto             # hand them back to the firmware
+sudo legionc fan test 3000 -s 30  # a fixed speed for a while, under a temperature guard
+```
+
+**A fan target on this hardware is a fixed speed, not a floor.** Measured: with
+both fans at 2500 rpm and the CPU at 120 W, the package climbed from 78 to 93 C
+in 40 seconds and the fans never moved. The firmware does not step in. Whatever
+sets a fixed speed has taken over cooling, so the rules below are not options:
+
+- A curve is accepted only if it reaches full speed by 85 C.
+- At 90 C on the instantaneous reading, every fan goes to maximum, whatever
+  the curve says. An unreadable temperature also means maximum.
+- The curve itself follows a smoothed temperature (about 8 s), so a compile's
+  sub-second spike does not make the fans howl.
+- When `legiond` stops it returns the fans to firmware auto; if it is killed
+  outright, the unit's `ExecStopPost` does the same. Both paths are tested.
+- `legionc fan test` always ends in auto and stops early at 90 C. The CLI never
+  leaves a fixed speed behind; only the daemon holds one.
+
+In `/etc/legion-center.conf`:
+
+```text
+fan = curve                                      # or auto (default) or max
+curve = 50:1700 60:2300 70:3100 78:4200 85:5300  # temperature:rpm
+```
+
+The hotter of the CPU package and the GPU (when it is awake) drives the curve.
+
+## GPU
+
+`legionc report` and `legionc watch` show the discrete NVIDIA GPU's power,
+enforced limit, temperature, clock and throttle reasons. They ask `nvidia-smi`
+only when the PCI runtime status says the GPU is already awake, so looking
+never wakes it.
+
+The GPU's power ceiling is not settable from here. The driver reports
+`Requested Power Limit: N/A`, and the firmware's GPU knobs move only in the
+custom profile, which on the reference machine costs the GPU 20 W. `report`
+does flag one known fault: an enforced limit under half the ceiling, which is
+how the Gen 10 "GPU stuck low" problem shows up.
+
 ## What it reads, and why each one matters
 
 | Source | What it answers |
@@ -125,7 +173,8 @@ Real workloads draw less than this load, so they run cooler than the table.
 | `IA32_CORE_PERF_LIMIT_REASONS` | whether power or heat is holding the CPU back |
 | `MSR_TEMPERATURE_TARGET` | where the thermal trip really is |
 | `MSR_PKG_POWER_LIMIT` bit 63 | whether firmware locked the MSR limits |
-| hwmon `coretemp`, `lenovo_wmi_other` | package temperature and fan speed |
+| hwmon `coretemp`, `lenovo_wmi_other` | package temperature, fan speed and fan targets |
+| `nvidia-smi`, PCI runtime status | GPU state, read only when already awake |
 | `platform_profile` | the current mode, and a wake-up when it changes |
 
 Reading both RAPL families is the point. A machine can report a 140 W limit on
