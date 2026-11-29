@@ -166,6 +166,17 @@ fn main() -> ExitCode {
         None => println!("{current}: no limits configured for this mode, leaving it alone"),
     }
 
+    if let Some(choice) = &cfg.charge {
+        if opts.dry_run {
+            println!("battery: would set charging policy {choice}");
+        } else {
+            match legion_apply::battery::set_charge_type(choice) {
+                Ok(t) => println!("battery: charging policy {t}"),
+                Err(e) => eprintln!("battery: {e}"),
+            }
+        }
+    }
+
     if opts.once {
         // A one-shot run never touches the fans: setting a fixed speed and
         // exiting would leave cooling with nobody watching the temperature.

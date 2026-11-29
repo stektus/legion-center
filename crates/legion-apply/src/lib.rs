@@ -11,6 +11,7 @@
 //!
 //! The thermal trip point and PROCHOT are never touched by anything here.
 
+pub mod battery;
 pub mod fans;
 
 use legion_hal::bounds::PowerBounds;

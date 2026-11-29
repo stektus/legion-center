@@ -8,6 +8,7 @@
 //! Nothing in this crate writes. Applying settings belongs to the daemon, so
 //! that reading hardware stays safe to do from anywhere.
 
+pub mod battery;
 pub mod bounds;
 pub mod cpu;
 pub mod dmi;

@@ -37,6 +37,8 @@ pub enum FanMode {
 pub struct Config {
     pub modes: BTreeMap<String, ModeLimits>,
     pub fan: FanMode,
+    /// Charging policy to apply at start, as given (`fast`, `long-life`, ...).
+    pub charge: Option<String>,
     /// Lines that could not be understood, reported rather than ignored.
     pub problems: Vec<String>,
 }
@@ -70,6 +72,10 @@ impl Config {
                         Ok(c) => curve = Some(c),
                         Err(e) => cfg.problems.push(format!("line {}: curve: {e}", n + 1)),
                     }
+                    continue;
+                }
+                "charge" => {
+                    cfg.charge = Some(values.trim().to_string());
                     continue;
                 }
                 _ => {}

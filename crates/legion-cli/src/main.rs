@@ -24,6 +24,7 @@ fn main() {
         "set" => apply_cmd(&args, false),
         "test" => apply_cmd(&args, true),
         "fan" | "fans" => fan_cmd(&args),
+        "battery" | "bat" => battery_cmd(&args),
         "-h" | "--help" | "help" => usage(),
         other => {
             eprintln!("unknown command: {other}\n");
@@ -44,6 +45,9 @@ fn usage() {
     println!("  legionc fan                 show fans");
     println!("  legionc fan auto | max      hand fans to firmware / run them flat out");
     println!("  legionc fan test RPM [-s secs]   fixed speed under a temperature guard");
+    println!("  legionc battery                          charge, health, policy");
+    println!("  legionc battery charge fast|standard|long-life");
+    println!("  legionc battery usb on|off               power USB while off or asleep");
     println!();
     println!("A fixed fan speed is NOT overridden by firmware, so `fan test` always");
     println!("returns to auto and drops out at 90 C. For a lasting curve use legiond.");
@@ -191,6 +195,7 @@ fn report() {
     }
 
     print_gpu();
+    print_battery();
 
     match msr::Msr::open(&m.cpus) {
         Ok(msr) => print_msr(&msr),
@@ -376,6 +381,102 @@ fn gpu_cell() -> String {
             None => "?".into(),
         },
         Some(_) => "asleep".into(),
+    }
+}
+
+// ------------------------------------------------------------------- battery
+
+fn charge_label(t: &str) -> &'static str {
+    match t {
+        "Fast" => "rapid charge",
+        "Standard" => "standard",
+        "Long_Life" => "conservation (stops short of full to slow wear)",
+        _ => "unknown",
+    }
+}
+
+fn print_battery() {
+    let Some(b) = legion_hal::battery::battery() else {
+        return;
+    };
+    let f = |v: Option<f64>, unit: &str| {
+        v.map(|x| format!("{x:.1} {unit}"))
+            .unwrap_or_else(|| "-".into())
+    };
+    println!();
+    println!("BATTERY");
+    println!(
+        "  charge         {}   {}",
+        b.percent
+            .map(|p| format!("{p} %"))
+            .unwrap_or_else(|| "-".into()),
+        b.status.as_deref().unwrap_or("-")
+    );
+    println!(
+        "  energy         {} of {} (design {})",
+        f(b.energy_now_wh, "Wh"),
+        f(b.energy_full_wh, "Wh"),
+        f(b.energy_design_wh, "Wh")
+    );
+    println!(
+        "  health         {}   cycles {}",
+        b.health_percent()
+            .map(|h| format!("{h:.1} %"))
+            .unwrap_or_else(|| "-".into()),
+        opt(b.cycles)
+    );
+    println!("  power          {}", f(b.power_w, "W"));
+    if let Some(t) = &b.charge_type {
+        println!("  policy         {t} — {}", charge_label(t));
+        println!("  offered        {}", b.charge_types.join(", "));
+    }
+    if let Some(u) = b.usb_charging {
+        println!("  usb when off   {}", if u { "powered" } else { "off" });
+    }
+}
+
+fn battery_cmd(args: &[String]) {
+    match args.get(1).map(String::as_str) {
+        None | Some("show") => {
+            if legion_hal::battery::battery().is_none() {
+                println!("no battery");
+            }
+            print_battery();
+        }
+        Some("charge") => {
+            let Some(choice) = args.get(2) else {
+                eprintln!("usage: legionc battery charge fast|standard|long-life");
+                std::process::exit(2);
+            };
+            match legion_apply::battery::set_charge_type(choice) {
+                Ok(t) => println!("charging policy: {t} — {}", charge_label(&t)),
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("usb") => {
+            let on = match args.get(2).map(String::as_str) {
+                Some("on") => true,
+                Some("off") => false,
+                _ => {
+                    eprintln!("usage: legionc battery usb on|off");
+                    std::process::exit(2);
+                }
+            };
+            match legion_apply::battery::set_usb_charging(on) {
+                Ok(()) => println!("usb power while off: {}", if on { "on" } else { "off" }),
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some(other) => {
+            eprintln!("unknown battery command {other}: use show, charge or usb");
+            std::process::exit(2);
+        }
     }
 }
 
