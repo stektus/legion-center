@@ -5,3 +5,9 @@
 # local experiments and captured hardware dumps
 /scratch
 *.log
+
+# makepkg run inside packaging/arch
+/packaging/arch/src/
+/packaging/arch/pkg/
+/packaging/arch/legion-center/
+/packaging/arch/*.pkg.tar.*

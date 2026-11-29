@@ -1,0 +1,84 @@
+# Maintainer: stektus <stektus@users.noreply.github.com>
+#
+# Builds from the git repository. A tagged-release package (legion-center)
+# can follow once there are releases; this one tracks main.
+
+pkgname=legion-center-git
+_pkgname=legion-center
+pkgver=0.1.0.r0.g0000000
+pkgrel=1
+pkgdesc="Power limits, fans and battery for Lenovo Legion laptops, following the Fn+Q mode switch"
+arch=('x86_64')
+url="https://github.com/stektus/legion-center"
+license=('GPL-3.0-or-later')
+depends=(
+  'gcc-libs'
+  'glibc'
+  'polkit'            # pkexec, and the rule that lets the window apply changes
+  # Loaded at run time by the window (winit), not linked:
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'wayland'
+  'libx11'
+  'libxcb'
+  'libxcursor'
+  'libxi'
+)
+makedepends=('cargo' 'git')
+optdepends=(
+  'power-profiles-daemon: switch modes from the window (Fn+Q works without it)'
+  'nvidia-utils: GPU power and temperature in the window and in legionc'
+)
+provides=("$_pkgname")
+conflicts=("$_pkgname")
+backup=('etc/legion-center.conf')
+install=legion-center.install
+source=("$_pkgname::git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$_pkgname"
+  local base
+  base=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+  printf '%s.r%s.g%s' "$base" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd "$_pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$_pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --workspace
+}
+
+check() {
+  cd "$_pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo test --frozen --workspace
+}
+
+package() {
+  cd "$_pkgname"
+  install -Dm755 target/release/legionc target/release/legiond \
+                 target/release/legion-center -t "$pkgdir/usr/bin/"
+
+  install -Dm644 packaging/legiond.service \
+                 "$pkgdir/usr/lib/systemd/system/legiond.service"
+  install -Dm644 packaging/legion-center-modules.conf \
+                 "$pkgdir/usr/lib/modules-load.d/legion-center.conf"
+  install -Dm644 packaging/io.github.stektus.legion-center.policy \
+                 "$pkgdir/usr/share/polkit-1/actions/io.github.stektus.legion-center.policy"
+  install -Dm644 packaging/legion-center.desktop \
+                 "$pkgdir/usr/share/applications/legion-center.desktop"
+
+  # Measured on one machine; the install message says to measure your own.
+  install -Dm644 packaging/legion-center.conf "$pkgdir/etc/legion-center.conf"
+
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$_pkgname/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

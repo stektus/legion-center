@@ -29,7 +29,7 @@ Working:
 - `legion-center` — a desktop window with all of the above on one screen, and
   a Tune page for the limits and the fan curve.
 
-Planned: Arch packaging, per-model profiles.
+Planned: per-model profiles.
 
 ## Why not an out-of-tree kernel module
 
@@ -83,21 +83,41 @@ daemon says so in the journal instead of quietly writing something else.
 
 ### Install
 
+On Arch and its derivatives, build the package:
+
+```sh
+git clone https://github.com/stektus/legion-center
+cd legion-center/packaging/arch
+makepkg -si
+```
+
+It installs the three programs, the systemd unit, the polkit rule, the
+`msr` module autoload, the menu entry, and `/etc/legion-center.conf` — which
+pacman then treats as yours and never overwrites on upgrade. Nothing starts by
+itself. Measure your values first (below), then:
+
+```sh
+sudo systemctl enable --now legiond.service
+journalctl -u legiond -f              # press Fn+Q and watch it follow
+```
+
+Elsewhere, install by hand:
+
 ```sh
 cargo build --release
 sudo install -Dm755 target/release/legionc target/release/legiond \
                     target/release/legion-center -t /usr/bin/
+sudo install -Dm644 packaging/legiond.service /usr/lib/systemd/system/legiond.service
 sudo install -Dm644 packaging/legion-center.conf /etc/legion-center.conf
-sudo install -Dm644 packaging/legiond.service /etc/systemd/system/legiond.service
-sudo install -Dm644 packaging/legion-center-modules.conf /etc/modules-load.d/legion-center.conf
+sudo install -Dm644 packaging/legion-center-modules.conf /usr/lib/modules-load.d/legion-center.conf
 sudo install -Dm644 packaging/legion-center.desktop /usr/share/applications/legion-center.desktop
 sudo install -Dm644 packaging/io.github.stektus.legion-center.policy \
                     /usr/share/polkit-1/actions/io.github.stektus.legion-center.policy
-sudoedit /etc/legion-center.conf      # your own values, see below
 sudo systemctl daemon-reload
-sudo systemctl enable --now legiond.service
-journalctl -u legiond -f              # press Fn+Q and watch it follow
 ```
+
+Removing the package stops `legiond` first and returns the fans to firmware
+control, so no fixed fan speed is left behind.
 
 ### Finding your values
 

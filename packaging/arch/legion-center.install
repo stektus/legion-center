@@ -1,0 +1,38 @@
+post_install() {
+  cat <<'MSG'
+
+  legion-center is installed but nothing is running yet.
+
+  1. Check what your machine allows and what it takes:
+       legionc bounds
+       sudo legionc test --pl1 90 --pl2 100 -s 120
+     A value is right when a long test stays power limited, with room
+     below the thermal trip. The shipped /etc/legion-center.conf was
+     measured on one Legion Pro 5 16IRX10 — edit it for yours.
+
+  2. Start the daemon, which applies limits and follows Fn+Q:
+       sudo systemctl enable --now legiond.service
+
+  3. Open "Legion Center" from the menu.
+
+  The msr module is loaded at next boot; to use it now:
+       sudo modprobe msr
+
+MSG
+}
+
+post_upgrade() {
+  cat <<'MSG'
+
+  legion-center was upgraded. Restart the daemon to run the new version:
+       sudo systemctl restart legiond.service
+
+MSG
+}
+
+pre_remove() {
+  # A fixed fan speed is not overridden by the firmware, so never leave one
+  # behind: stop the daemon (it hands the fans back) before its files go.
+  systemctl disable --now legiond.service >/dev/null 2>&1 || true
+  /usr/bin/legionc fan auto >/dev/null 2>&1 || true
+}
