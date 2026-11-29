@@ -359,27 +359,35 @@ fn header(app: &App) -> Element<'_, Message> {
             .style(style::chip(app.page == p))
             .on_press(Message::ShowPage(p))
     };
+    // The two sides take equal shares of the width, so the tabs sit at the
+    // window's centre whatever the model name or the status line says.
     row![
-        column![
-            text("LEGION CENTER")
-                .size(13)
-                .font(style::bold())
-                .color(style::TEXT),
-            text(format!("{}  ·  {}", app.machine.model, app.machine.cpu))
-                .size(13)
-                .color(style::MUTED),
-        ]
-        .spacing(4),
-        space::horizontal(),
+        container(
+            column![
+                text("LEGION CENTER")
+                    .size(13)
+                    .font(style::bold())
+                    .color(style::TEXT),
+                text(format!("{}  ·  {}", app.machine.model, app.machine.cpu))
+                    .size(13)
+                    .color(style::MUTED),
+            ]
+            .spacing(4),
+        )
+        .width(Length::FillPortion(1)),
         row![tab(Page::Overview, "Overview"), tab(Page::Tune, "Tune")].spacing(8),
-        space::horizontal(),
-        row![
-            text("●").size(12).color(dot),
-            text(status).size(12).color(style::MUTED),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
+        container(
+            row![
+                text("●").size(12).color(dot),
+                text(status).size(12).color(style::MUTED),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::FillPortion(1))
+        .align_x(Alignment::End),
     ]
+    .spacing(16)
     .align_y(Alignment::Center)
     .into()
 }
