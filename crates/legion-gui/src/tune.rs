@@ -136,9 +136,19 @@ impl Draft {
         self.dirty = true;
     }
 
-    /// The configuration text to install.
-    pub fn render(&self) -> String {
-        let mut t = self.base.clone();
+    /// The configuration text to install, built on the file as it is now.
+    /// The window may have been open for a while, and in the meantime the
+    /// charging policy, or a hand edit, may have changed the file; applying
+    /// onto the text read at opening would quietly undo that.
+    pub fn render_current(&self) -> String {
+        let now = std::fs::read_to_string(crate::data::config_path());
+        self.render_onto(now.as_deref().unwrap_or(&self.base))
+    }
+
+    /// The configuration text with this draft's lines set on `base`; every
+    /// other line is kept as it is.
+    pub fn render_onto(&self, base: &str) -> String {
+        let mut t = base.to_string();
         for (i, (mode, _, _)) in MODES.iter().enumerate() {
             let (a, b) = self.limits[i];
             t = edit::set(&t, mode, &format!("{a:.0} {b:.0}"));
@@ -441,11 +451,22 @@ mod tests {
     }
 
     #[test]
+    fn applying_keeps_what_changed_since_opening() {
+        let mut d = draft("performance = 90 100\nfan = auto\n");
+        d.set_pl1(2, 80.0);
+        // Meanwhile the charging policy was saved from the Battery card.
+        let now = "performance = 90 100\nfan = auto\ncharge      = long-life\n";
+        let cfg = Config::parse(&d.render_onto(now));
+        assert_eq!(cfg.charge.as_deref(), Some("long-life"));
+        assert_eq!(cfg.for_mode("performance").map(|l| l.pl1_w), Some(80.0));
+    }
+
+    #[test]
     fn rendered_text_parses_and_keeps_comments() {
         let mut d = draft("# keep me\nperformance = 90 100\n");
         d.set_pl2(2, 110.0);
         d.set_fan(FanChoice::Curve);
-        let out = d.render();
+        let out = d.render_onto(&d.base);
         assert!(out.contains("# keep me"));
         let cfg = Config::parse(&out);
         assert!(cfg.problems.is_empty(), "{:?}", cfg.problems);

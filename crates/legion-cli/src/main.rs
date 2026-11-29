@@ -399,6 +399,16 @@ fn charge_label(t: &str) -> &'static str {
     }
 }
 
+/// The configuration's word for a charging policy.
+fn charge_word(t: &str) -> &str {
+    match t {
+        "Fast" => "fast",
+        "Standard" => "standard",
+        "Long_Life" => "long-life",
+        other => other,
+    }
+}
+
 fn print_battery() {
     let Some(b) = legion_hal::battery::battery() else {
         return;
@@ -452,12 +462,26 @@ fn battery_cmd(args: &[String]) {
                 eprintln!("usage: legionc battery charge fast|standard|long-life");
                 std::process::exit(2);
             };
-            match legion_apply::battery::set_charge_type(choice) {
-                Ok(t) => println!("charging policy: {t} — {}", charge_label(&t)),
+            let t = match legion_apply::battery::set_charge_type(choice) {
+                Ok(t) => t,
                 Err(e) => {
                     eprintln!("{e}");
                     std::process::exit(1);
                 }
+            };
+            println!("charging policy: {t} — {}", charge_label(&t));
+            // legiond applies the configured policy at every start, so a choice
+            // made here but not written there would be undone at the next boot.
+            let path = legion_config::DEFAULT_PATH;
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            let updated = legion_config::edit::set(&text, "charge", charge_word(&t));
+            if updated != text {
+                if let Err(e) = install_text(path, &updated) {
+                    eprintln!("set, but not saved in {path}: {e}; it may revert at the next boot");
+                    std::process::exit(1);
+                }
+                println!("saved in {path}");
+                reload_daemon();
             }
         }
         Some("usb") => {
@@ -975,6 +999,20 @@ fn read_source(src: &str) -> String {
     })
 }
 
+/// Replaces the configuration file atomically, keeping the previous version
+/// as `.bak`.
+fn install_text(path: &str, text: &str) -> std::io::Result<()> {
+    if std::path::Path::new(path).exists() {
+        std::fs::copy(path, format!("{path}.bak"))?;
+    }
+    let tmp = format!("{path}.new");
+    std::fs::write(&tmp, text)
+        .and_then(|_| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+}
+
 /// Asks a running legiond to re-read its configuration.
 fn reload_daemon() {
     let pid = std::fs::read_dir("/proc")
@@ -1028,17 +1066,8 @@ fn config_cmd(args: &[String]) {
                 println!("configuration is valid for this machine");
                 return;
             }
-            // Keep the previous version, then replace atomically.
-            if std::path::Path::new(path).exists() {
-                if let Err(e) = std::fs::copy(path, format!("{path}.bak")) {
-                    eprintln!("cannot back up {path}: {e}");
-                    std::process::exit(1);
-                }
-            }
-            let tmp = format!("{path}.new");
-            if let Err(e) = std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, path)) {
-                eprintln!("cannot write {path}: {e} (run as root)");
-                let _ = std::fs::remove_file(&tmp);
+            if let Err(e) = install_text(path, &text) {
+                eprintln!("cannot install {path}: {e} (run as root)");
                 std::process::exit(1);
             }
             println!("installed {path} (previous kept as {path}.bak)");

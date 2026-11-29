@@ -199,7 +199,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::Apply => {
             if app.applying.is_none() {
                 app.status = None;
-                app.applying = Some(install_config(app.draft.render()));
+                app.applying = Some(install_config(app.draft.render_current()));
             }
         }
         Message::SetMode(ppd) => {

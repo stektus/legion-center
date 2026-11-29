@@ -227,8 +227,11 @@ sudo legionc battery usb off                 # USB power while off or asleep
 
 Charging goes through the standard `charge_types` attribute: `Fast` (rapid
 charge), `Standard`, `Long_Life` (conservation, which stops well short of full
-to slow wear; the exact cap is the firmware's and is not exposed). `legiond`
-can set one at start with `charge = long-life` in the config.
+to slow wear; the exact cap is the firmware's and is not exposed). The choice,
+from the command or from the window, is saved as `charge = …` in
+`/etc/legion-center.conf`, and `legiond` sets it again at every start, so it
+holds across reboots whatever the firmware remembers. There is no setting for
+a percentage: the firmware offers only these three.
 
 ## Fans
 
