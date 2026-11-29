@@ -1,0 +1,78 @@
+name: Report your model
+description: Tell us how legion-center behaves on your Legion — working or not. This is how support for other models is built.
+title: "[model] "
+labels: ["model report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        legion-center is tested on one machine (Legion Pro 5 16IRX10, 83NN).
+        Every other model is supported only as far as reports like this one
+        show. A short "it works" is as useful as a detailed failure.
+
+        Nothing here needs you to change a limit. The first two outputs are
+        read-only and need no root.
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: The marketing name and the machine type in brackets, as `legionc report` prints them under MACHINE.
+      placeholder: Legion Pro 5 16IRX10 (83NN)
+    validations:
+      required: true
+  - type: input
+    id: cpu_gpu
+    attributes:
+      label: CPU and GPU
+      placeholder: Core i9-14900HX, RTX 5070 Laptop
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Output of `legionc report`
+      description: Contains no serial numbers; please look it over before posting anyway.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: bounds
+    attributes:
+      label: Output of `legionc bounds`
+      render: text
+    validations:
+      required: true
+  - type: checkboxes
+    id: works
+    attributes:
+      label: What works
+      description: Tick what you tried and saw working. Leave the rest unticked.
+      options:
+        - label: legiond starts and applies the limits for the current mode
+        - label: Fn+Q switches mode and legiond follows it (`journalctl -u legiond -f`)
+        - label: The window opens and shows live power, clock and temperature
+        - label: Fans show their speed (`legionc fan`)
+        - label: "`sudo legionc fan max` and `sudo legionc fan auto` work"
+        - label: The charging policy can be changed
+        - label: The tray icon appears and follows the mode
+  - type: textarea
+    id: test
+    attributes:
+      label: A measured run (optional)
+      description: |
+        `sudo legionc test --pl1 W --pl2 W -s 60` with values inside what
+        `legionc bounds` printed. It loads the CPU, measures, and always puts
+        the old limits back. Start low, and paste the whole output.
+      render: text
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything that did not work, or looked wrong
+      description: Error messages, odd numbers, a mode that is missing, fans that do not react.
+  - type: input
+    id: version
+    attributes:
+      label: Version, distribution and kernel
+      placeholder: legion-center-git 0.1.0.r16.g69fcc15-1, Arch Linux, 7.3.6-arch1-1
+    validations:
+      required: true

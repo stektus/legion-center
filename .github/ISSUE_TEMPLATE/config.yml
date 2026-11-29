@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: How to install, find your values and use the window
+    url: https://github.com/stektus/legion-center#readme
+    about: Most questions are answered in the README — installation, measuring safe limits, fans and battery.

@@ -1,0 +1,89 @@
+name: Bug report
+description: Something does not work as described, or does something it should not.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time. The outputs below are what make a report
+        actionable: they show what your machine declares and what it actually
+        does, which is usually where the answer is.
+
+        `legionc report` contains no serial numbers, user names or home paths,
+        but please look over everything before posting.
+
+        **If a fan is stuck at a fixed speed or the machine runs hot right now,**
+        first run `sudo legionc fan auto` — that hands the fans back to the
+        firmware — and then report.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+      placeholder: |
+        I set Performance to 90/100 W on the Tune page and pressed Apply.
+        Expected: the limits change. Instead: "Not changed: ..."
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to reproduce
+      description: The exact commands or clicks, if you can repeat it.
+      placeholder: |
+        1. sudo systemctl restart legiond
+        2. press Fn+Q twice
+        3. ...
+  - type: dropdown
+    id: part
+    attributes:
+      label: Which part
+      multiple: true
+      options:
+        - legiond (the daemon, Fn+Q following)
+        - legion-center (the window)
+        - legion-tray (the tray icon)
+        - legionc (command line)
+        - Fans
+        - Battery / charging policy
+        - Packaging / install
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Output of `legionc report`
+      description: Run as your user; no root needed.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: bounds
+    attributes:
+      label: Output of `legionc bounds`
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: journal
+    attributes:
+      label: Daemon log
+      description: "`journalctl -u legiond -b --no-pager | tail -n 60` — if the daemon is involved."
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "`pacman -Q legion-center-git`, or `git rev-parse --short HEAD` for a build from source."
+      placeholder: legion-center-git 0.1.0.r16.g69fcc15-1
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Distribution, kernel and desktop
+      description: "For example: CachyOS, `uname -r`, COSMIC on Wayland."
+      placeholder: Arch Linux, 7.3.6-arch1-1, KDE Plasma 6 (Wayland)
+    validations:
+      required: true

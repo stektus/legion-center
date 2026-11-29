@@ -1,0 +1,38 @@
+name: Feature request
+description: Something legion-center should do that it does not do yet.
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        legion-center works only through interfaces the mainline kernel
+        already provides — no out-of-tree module, no DKMS. A feature is
+        possible when the kernel exposes the control on your machine; the last
+        field below helps tell whether it does.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you want to do
+      description: The problem first, then the feature. "I want the fans quieter on battery" says more than "add a setting".
+    validations:
+      required: true
+  - type: textarea
+    id: how
+    attributes:
+      label: How it could look
+      description: In the window, the tray, the command line or the config file. Legion Space's behaviour on Windows is a fine reference.
+  - type: textarea
+    id: interface
+    attributes:
+      label: Where the kernel exposes it (if you know)
+      description: |
+        A path in /sys, a firmware attribute from `legionc report`, a hwmon
+        node. Leave empty if unsure.
+      placeholder: /sys/bus/platform/devices/VPC2004:00/fn_lock
+      render: text
+  - type: input
+    id: model
+    attributes:
+      label: Your model
+      placeholder: Legion Pro 5 16IRX10 (83NN)

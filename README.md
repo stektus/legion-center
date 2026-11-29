@@ -343,8 +343,11 @@ the disabled MSR zone while an enabled MMIO zone holds it at 30 W, and only the
 Legion Pro 5 16IRX10 (83NN), i9-14900HX + RTX 5070 Laptop, BIOS S9CN13WW,
 kernel 7.3, CachyOS.
 
-Reports from other models are welcome — `legionc report` and `legionc bounds`
-output is exactly what a model profile is built from.
+Reports from other models are welcome — working or not. The
+[model report form](https://github.com/stektus/legion-center/issues/new?template=model_report.yml)
+asks for `legionc report` and `legionc bounds`, which is exactly what a model
+profile is built from. Bugs and ideas have
+[forms of their own](https://github.com/stektus/legion-center/issues/new/choose).
 
 ## Not affiliated with Lenovo
 
