@@ -293,11 +293,6 @@ kernel 7.3, CachyOS.
 Reports from other models are welcome — `legionc report` and `legionc bounds`
 output is exactly what a model profile is built from.
 
-## Authors
-
-- stektus — idea, hardware, testing on the reference machine
-- Claude (Anthropic) — design and implementation, working with stektus
-
 ## Not affiliated with Lenovo
 
 This is an independent project. It is not made, endorsed or supported by
