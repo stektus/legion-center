@@ -11,6 +11,8 @@
 //!
 //! The thermal trip point and PROCHOT are never touched by anything here.
 
+pub mod fans;
+
 use legion_hal::bounds::PowerBounds;
 use legion_hal::power_supply::PowerSupply;
 use legion_hal::rapl::{self, Zone};

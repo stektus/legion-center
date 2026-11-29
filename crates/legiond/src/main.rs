@@ -9,14 +9,39 @@
 //! waits on the profile file, so the hotkey takes effect at once.
 
 mod config;
+mod fancurve;
+mod governor;
 mod watch;
 
 use config::{Config, ModeLimits};
+use governor::FanGovernor;
 use legion_apply::{Applier, Request};
 use legion_hal::bounds::PowerBounds;
 use legion_hal::firmware::FirmwareAttributes;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use watch::ProfileWatcher;
+
+/// Set from the signal handler; the main loop notices it within one tick.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
+
+/// SIGTERM is how systemd stops the service; SIGINT is Ctrl+C in a terminal.
+/// Either way the fans must not be left at a fixed speed, so both are caught.
+fn install_signal_handlers() {
+    let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    // Safety: the handler only stores to an atomic, which is signal safe.
+    unsafe {
+        libc::signal(libc::SIGTERM, handler);
+        libc::signal(libc::SIGINT, handler);
+    }
+}
+
+/// While a fan curve runs, the loop wakes this often to look at temperature.
+const FAN_TICK_MS: i32 = 2_000;
 
 const DEFAULT_CONFIG: &str = "/etc/legion-center.conf";
 /// Firmware can quietly put its own values back, so limits are re-asserted
@@ -142,11 +167,26 @@ fn main() -> ExitCode {
     }
 
     if opts.once {
+        // A one-shot run never touches the fans: setting a fixed speed and
+        // exiting would leave cooling with nobody watching the temperature.
         return ExitCode::SUCCESS;
     }
 
+    install_signal_handlers();
+    let mut fans = FanGovernor::new(cfg.fan.clone(), opts.dry_run);
+    let wait_ms = if fans.needs_ticks() {
+        FAN_TICK_MS
+    } else {
+        REASSERT_EVERY_MS
+    };
+    let mut since_reassert_ms = 0;
+    fans.tick();
+
     loop {
-        match watcher.wait(REASSERT_EVERY_MS) {
+        if STOP.load(Ordering::SeqCst) {
+            break;
+        }
+        match watcher.wait(wait_ms) {
             Ok(Some(mode)) => {
                 // sysfs can wake the waiter more than once for a single switch.
                 // Re-applying identical limits is harmless but makes the log
@@ -169,8 +209,15 @@ fn main() -> ExitCode {
                     None => println!("{current}: no limits configured, leaving it alone"),
                 }
             }
-            // Timed out: re-assert in case firmware reset the values behind us.
+            // Timed out (or interrupted by a signal).
             Ok(None) => {
+                since_reassert_ms += wait_ms;
+                if since_reassert_ms < REASSERT_EVERY_MS {
+                    fans.tick();
+                    continue;
+                }
+                since_reassert_ms = 0;
+                // Re-assert in case firmware reset the values behind us.
                 if let Some(l) = cfg.for_mode(&current) {
                     let now = applier.read();
                     // Written with matches! rather than is_none_or to keep the
@@ -185,8 +232,14 @@ fn main() -> ExitCode {
             }
             Err(e) => {
                 eprintln!("watch failed: {e}");
+                fans.release();
                 return ExitCode::FAILURE;
             }
         }
+        fans.tick();
     }
+
+    println!("stopping");
+    fans.release();
+    ExitCode::SUCCESS
 }

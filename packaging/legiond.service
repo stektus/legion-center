@@ -7,6 +7,9 @@ ConditionPathExists=/sys/class/powercap/intel-rapl-mmio:0
 [Service]
 Type=simple
 ExecStart=/usr/bin/legiond --config /etc/legion-center.conf
+# A fixed fan speed is not overridden by firmware. legiond hands the fans back
+# on SIGTERM itself; this covers the case where it crashed or was killed.
+ExecStopPost=/usr/bin/legionc fan auto
 Restart=on-failure
 RestartSec=5
 # It only writes power limits; nothing else needs to be reachable.

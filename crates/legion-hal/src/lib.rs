@@ -11,7 +11,9 @@
 pub mod bounds;
 pub mod cpu;
 pub mod dmi;
+pub mod fans;
 pub mod firmware;
+pub mod gpu;
 pub mod msr;
 pub mod power_supply;
 pub mod profile;

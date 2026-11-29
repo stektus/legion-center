@@ -23,6 +23,7 @@ fn main() {
         "bounds" => bounds_cmd(),
         "set" => apply_cmd(&args, false),
         "test" => apply_cmd(&args, true),
+        "fan" | "fans" => fan_cmd(&args),
         "-h" | "--help" | "help" => usage(),
         other => {
             eprintln!("unknown command: {other}\n");
@@ -40,6 +41,12 @@ fn usage() {
     println!("  legionc bounds        the limits this machine declares as safe");
     println!("  legionc test  --pl1 W --pl2 W [-s secs]   apply, measure, restore");
     println!("  legionc set   --pl1 W --pl2 W [--verify]  apply and keep");
+    println!("  legionc fan                 show fans");
+    println!("  legionc fan auto | max      hand fans to firmware / run them flat out");
+    println!("  legionc fan test RPM [-s secs]   fixed speed under a temperature guard");
+    println!();
+    println!("A fixed fan speed is NOT overridden by firmware, so `fan test` always");
+    println!("returns to auto and drops out at 90 C. For a lasting curve use legiond.");
     println!();
     println!("`test` always puts the old values back. `set` keeps them until reboot.");
     println!("Writing and measuring need root. Add --battery to allow it off mains.");
@@ -168,6 +175,22 @@ fn report() {
             fans.join(" / ")
         }
     );
+    for f in legion_hal::fans::fans() {
+        println!(
+            "  fan{} control   {}   range {}..{} rpm, step {}",
+            f.index,
+            match f.target {
+                Some(0) => "firmware auto".to_string(),
+                Some(t) => format!("FIXED at {t} rpm"),
+                None => "-".to_string(),
+            },
+            opt(f.min),
+            opt(f.max),
+            opt(f.div)
+        );
+    }
+
+    print_gpu();
 
     match msr::Msr::open(&m.cpus) {
         Ok(msr) => print_msr(&msr),
@@ -278,8 +301,8 @@ fn watch(secs: u64) {
     let mut freq = msr.as_ref().and_then(|m| msr::FrequencyProbe::new(m).ok());
 
     println!(
-        "{:>5}  {:>7}  {:>8}  {:>6}  {:>12}  limited by",
-        "s", "watts", "avg MHz", "temp", "fans"
+        "{:>5}  {:>7}  {:>8}  {:>6}  {:>12}  {:>12}  limited by",
+        "s", "watts", "avg MHz", "temp", "fans", "gpu"
     );
     let start = Instant::now();
     std::thread::sleep(Duration::from_millis(200));
@@ -307,9 +330,10 @@ fn watch(secs: u64) {
                 }
             })
             .unwrap_or_else(|| "-".into());
+        let gpu = gpu_cell();
 
         println!(
-            "{:>5.0}  {:>7}  {:>8}  {:>6}  {:>12}  {}",
+            "{:>5.0}  {:>7}  {:>8}  {:>6}  {:>12}  {:>12}  {}",
             start.elapsed().as_secs_f64(),
             watts
                 .map(|v| format!("{v:.1}"))
@@ -322,9 +346,228 @@ fn watch(secs: u64) {
             } else {
                 fans.join("/")
             },
+            gpu,
             cause
         );
         let _ = std::io::stdout().flush();
+    }
+}
+
+fn opt(v: Option<u64>) -> String {
+    v.map(|x| x.to_string()).unwrap_or_else(|| "?".into())
+}
+
+// ---------------------------------------------------------------------- gpu
+
+/// "45 W 62 C", "asleep", or "-" — never wakes the GPU to fill the cell.
+fn gpu_cell() -> String {
+    match legion_hal::gpu::runtime_status().as_deref() {
+        None => "-".into(),
+        Some("active") => match legion_hal::gpu::status() {
+            Some(s) => format!(
+                "{} W {} C",
+                s.power_w
+                    .map(|v| format!("{v:.0}"))
+                    .unwrap_or_else(|| "?".into()),
+                s.temp_c
+                    .map(|v| format!("{v:.0}"))
+                    .unwrap_or_else(|| "?".into())
+            ),
+            None => "?".into(),
+        },
+        Some(_) => "asleep".into(),
+    }
+}
+
+fn print_gpu() {
+    let Some(state) = legion_hal::gpu::runtime_status() else {
+        return;
+    };
+    println!();
+    println!("GPU");
+    if state != "active" {
+        println!("  state          {state} — not queried, so as not to wake it");
+        return;
+    }
+    let Some(s) = legion_hal::gpu::status() else {
+        println!("  state          awake, but nvidia-smi gave no answer");
+        return;
+    };
+    let w = |v: Option<f64>| v.map(|x| format!("{x:.0} W")).unwrap_or_else(|| "-".into());
+    println!("  model          {}", s.name.as_deref().unwrap_or("-"));
+    println!(
+        "  state          awake, {}",
+        s.pstate.as_deref().unwrap_or("-")
+    );
+    println!(
+        "  power          {} now, limit {} (ceiling {})",
+        s.power_w
+            .map(|x| format!("{x:.1} W"))
+            .unwrap_or_else(|| "-".into()),
+        w(s.limit_w),
+        w(s.max_limit_w)
+    );
+    println!(
+        "  temperature    {}",
+        s.temp_c
+            .map(|x| format!("{x:.0} C"))
+            .unwrap_or_else(|| "-".into())
+    );
+    println!(
+        "  clock / load   {} / {}",
+        s.clock_mhz
+            .map(|x| format!("{x:.0} MHz"))
+            .unwrap_or_else(|| "-".into()),
+        s.util_pct
+            .map(|x| format!("{x:.0} %"))
+            .unwrap_or_else(|| "-".into())
+    );
+    println!(
+        "  limited by     {}",
+        if s.reasons.is_empty() {
+            "nothing".to_string()
+        } else {
+            s.reasons.join(", ")
+        }
+    );
+    if s.looks_stuck_low() {
+        println!(
+            "  WARNING        the enforced limit is under half the ceiling; this is the\n\
+             \x20                known Gen 10 fault where the GPU stays pinned low"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------- fans
+
+fn legiond_runs_curve() -> bool {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            std::fs::read_to_string(e.path().join("comm"))
+                .map(|c| c.trim() == "legiond")
+                .unwrap_or(false)
+        })
+}
+
+fn fan_cmd(args: &[String]) {
+    let sub = args.get(1).map(String::as_str).unwrap_or("show");
+    if sub != "show" && legiond_runs_curve() {
+        println!(
+            "note: legiond is running and owns the fans if its config sets one;\n\
+             \x20     a change here may be undone on its next tick"
+        );
+    }
+    match sub {
+        "show" => {
+            for f in legion_hal::fans::fans() {
+                println!(
+                    "fan{}  {} rpm   {}   range {}..{} step {}",
+                    f.index,
+                    opt(f.rpm),
+                    match f.target {
+                        Some(0) => "firmware auto".to_string(),
+                        Some(t) => format!("FIXED at {t}"),
+                        None => "-".into(),
+                    },
+                    opt(f.min),
+                    opt(f.max),
+                    opt(f.div)
+                );
+            }
+        }
+        "auto" => report_result(
+            legion_apply::fans::all_auto(),
+            "fans returned to firmware auto",
+        ),
+        "max" => report_result(
+            legion_apply::fans::all_max(),
+            "fans at maximum until `legionc fan auto` (always safe for temperature)",
+        ),
+        "test" => fan_test(args),
+        other => {
+            eprintln!("unknown fan command {other}: use show, auto, max or test");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn report_result(r: Result<(), legion_apply::ApplyError>, ok: &str) {
+    match r {
+        Ok(()) => println!("{ok}"),
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Returns the fans to auto when dropped, however the test ends.
+struct FanAutoGuard;
+
+impl Drop for FanAutoGuard {
+    fn drop(&mut self) {
+        match legion_apply::fans::all_auto() {
+            Ok(()) => println!("fans returned to firmware auto"),
+            Err(e) => eprintln!("WARNING: could not return fans to auto: {e}"),
+        }
+    }
+}
+
+fn fan_test(args: &[String]) {
+    const GUARD_C: f64 = 90.0;
+    let Some(rpm) = args.get(2).and_then(|s| s.parse::<u64>().ok()) else {
+        eprintln!("usage: legionc fan test RPM [-s secs]");
+        std::process::exit(2);
+    };
+    let secs = args
+        .iter()
+        .position(|a| a == "-s" || a == "--seconds")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(20);
+
+    let written = match legion_apply::fans::all_fixed(rpm) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    let _guard = FanAutoGuard;
+    for (i, v) in &written {
+        println!("fan{i} fixed at {v} rpm for {secs}s (drops out at {GUARD_C:.0} C)");
+    }
+    let start = Instant::now();
+    while start.elapsed().as_secs() < secs {
+        std::thread::sleep(Duration::from_secs(2));
+        let t = legion_hal::thermal::package_temp_c();
+        let rpm: Vec<String> = legion_hal::fans::fans()
+            .iter()
+            .map(|f| opt(f.rpm))
+            .collect();
+        println!(
+            "{:>4.0}s  cpu {}  fans {}",
+            start.elapsed().as_secs_f64(),
+            t.map(|v| format!("{v:.0} C")).unwrap_or_else(|| "?".into()),
+            rpm.join("/")
+        );
+        if t.is_none_or_hot(GUARD_C) {
+            println!("temperature guard tripped, ending the test early");
+            break;
+        }
+    }
+}
+
+trait Hot {
+    fn is_none_or_hot(&self, limit: f64) -> bool;
+}
+
+impl Hot for Option<f64> {
+    fn is_none_or_hot(&self, limit: f64) -> bool {
+        !matches!(self, Some(t) if *t < limit)
     }
 }
 
