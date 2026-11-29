@@ -95,10 +95,13 @@ cd legion-center/packaging/arch
 makepkg -si
 ```
 
-It installs the three programs, the systemd unit, the polkit rule, the
-`msr` module autoload, the menu entry, and `/etc/legion-center.conf` — which
-pacman then treats as yours and never overwrites on upgrade. Nothing starts by
-itself. Measure your values first (below), then:
+It installs the four programs (`legionc`, `legiond`, the `legion-center`
+window and `legion-tray`), the systemd unit, the polkit action, the `msr`
+module autoload, the menu entry, the tray's autostart entry, and
+`/etc/legion-center.conf` — which pacman then treats as yours and never
+overwrites on upgrade. Only the tray starts by itself, at login; nothing
+changes a limit until you enable the daemon. Measure your values first
+(below), then:
 
 ```sh
 sudo systemctl enable --now legiond.service
@@ -171,7 +174,11 @@ sustained power limit, at 71 C, so cooling is not the constraint.
   `legiond` writes them to `/run/legion-center/state` — only while the window
   is open. Without the daemon the window says that, instead of showing stale
   numbers.
-- Changing the charging policy asks for your password through pkexec.
+- Changing the limits, the fans or the charging policy asks for your password
+  through pkexec. Through pkexec `legionc` does exactly two things — install
+  a configuration given on its input, and set the charging policy — so the
+  few minutes in which the password is remembered open nothing else. Every
+  other writing command needs `sudo`.
 - It draws in software. A GPU renderer could wake the discrete NVIDIA GPU
   just to paint a few numbers.
 
@@ -184,11 +191,12 @@ CPU temperature and fan speed.
 
 - A click opens the window, and closes it if it is open. Closing the window
   does not close the tray.
-- The menu switches mode, exactly like Fn+Q, and opens the Tune page.
+- The menu switches mode, exactly like Fn+Q, and opens the Tune page; an
+  open window turns to it, keeping any edits in progress.
 - It reads only what any user can read, and it does not make `legiond` start
   measuring; that happens only while the window is open.
 
-If you quit it, start it again from the "Show in tray" action of the Legion
+At login it waits for the panel if it starts first. If you quit it, start it again from the "Show in tray" action of the Legion
 Center menu entry, or turn it off for good in your desktop's startup settings.
 
 ### Tune
@@ -198,16 +206,20 @@ Center menu entry, or turn it off for good in your desktop's startup settings.
 The Tune page edits the limits of the three Fn+Q modes and the fan mode and
 curve. Every slider's range is what this machine's firmware declares, burst
 cannot be set below sustained, and the curve stays rising with its last point
-pinned to full speed — the same rules `legionc` enforces, so the window never
-offers a value that will be refused. `max-power` and `custom`, which the key
-does not reach, follow Performance.
+pinned to full speed — the same rules `legionc` enforces. A machine whose
+firmware declares no power bounds is offered no power sliders at all, and one
+without controllable fans no fan choices. When Performance is changed,
+`max-power` and `custom`, which the key does not reach, follow it.
 
-Apply hands the whole file to `pkexec legionc config import -`, which checks
-it against the firmware's bounds, keeps the previous file as
-`/etc/legion-center.conf.bak`, installs the new one and tells `legiond` to
-re-read it — no restart. The edit replaces only the lines it changes, so
-comments you wrote by hand stay. With the shipped polkit rule you enter your
-password once and are not asked again for a few minutes.
+Apply writes only the lines you changed, onto the installed file as it is at
+that moment: a mode you left to the firmware stays without a line, a curve you
+wrote by hand stays as written, and comments stay. The result goes to
+`pkexec legionc config import -`, which checks it against the firmware's
+bounds, keeps the previous file as `/etc/legion-center.conf.bak`, installs the
+new one and asks systemd to reload `legiond` — no restart. If `legiond` is not
+running the window says the file is saved but nothing has changed yet. With
+the shipped polkit action you enter your password once and are not asked
+again for a few minutes.
 
 The same from a terminal:
 
@@ -249,13 +261,17 @@ sets a fixed speed has taken over cooling, so the rules below are not options:
 
 - A curve is accepted only if it reaches full speed by 85 C.
 - At 90 C on the instantaneous reading, every fan goes to maximum, whatever
-  the curve says. An unreadable temperature also means maximum.
+  the curve says, and stays there while the machine cools back through the
+  curve's top. An unreadable temperature also means maximum, and so does a GPU
+  that is awake but whose temperature cannot be read.
 - The curve itself follows a smoothed temperature (about 8 s), so a compile's
   sub-second spike does not make the fans howl.
 - When `legiond` stops it returns the fans to firmware auto; if it is killed
   outright, the unit's `ExecStopPost` does the same. Both paths are tested.
-- `legionc fan test` always ends in auto and stops early at 90 C. The CLI never
-  leaves a fixed speed behind; only the daemon holds one.
+- `legionc fan test` always ends in auto — also on Ctrl+C, a closed terminal
+  or SIGTERM — stops early at 90 C and runs at most ten minutes. The CLI
+  never leaves a fixed speed behind; only the daemon holds one. `legionc test`
+  likewise puts the old limits back when interrupted.
 
 In `/etc/legion-center.conf`:
 
@@ -265,6 +281,8 @@ curve = 50:1700 60:2300 70:3100 78:4200 85:5300  # temperature:rpm
 ```
 
 The hotter of the CPU package and the GPU (when it is awake) drives the curve.
+A call to `nvidia-smi` that does not answer in three seconds is abandoned, so
+a wedged GPU cannot stall the daemon.
 
 ## GPU
 
@@ -301,14 +319,24 @@ the disabled MSR zone while an enabled MMIO zone holds it at 30 W, and only the
 ## Safety
 
 - Writes are clamped to the range the machine itself declares, taking the
-  stricter of the Lenovo WMI attributes and Intel DTT. Nothing in this source
-  tree carries a power number for your hardware.
+  stricter of the Lenovo WMI attributes and Intel DTT. The code carries no
+  power number for your hardware; the numbers in the shipped configuration
+  are the reference machine's, measured as described above.
+- A limit that is not a positive, finite number of watts is refused, in the
+  configuration, on the command line and at the moment of writing.
 - A source that reports `min == max` is treated as fixed, not as a floor —
   otherwise a safety check would clamp every request *up*.
 - Every write is read back, and a mismatch is reported, not hidden.
 - PL2 is never left below PL1.
 - The thermal trip point and PROCHOT are never touched.
-- Writing refuses to run on battery unless asked to.
+- `legionc set` and `test` refuse to run on battery unless given `--battery`.
+  `legiond` applies the configured limits on battery too: the configuration
+  is the request.
+- `legiond` runs sandboxed: read-only file system apart from `/sys`, `/dev`
+  and its own `/run/legion-center`, no network, and of root's capabilities
+  only raw I/O, for the MSRs.
+- Intel only. It needs the MMIO RAPL zone and `coretemp`, which AMD machines
+  do not have; the unit does not start without the former.
 
 ## Tested on
 

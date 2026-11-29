@@ -29,12 +29,17 @@ fn write(fan: &Fan, rpm: u64) -> Result<(), ApplyError> {
     })
 }
 
-/// Hands every fan back to the firmware. Always safe.
+/// Hands every fan back to the firmware. Always safe. Tries every fan even
+/// when one fails, so a single bad node never leaves the others fixed; the
+/// first error is returned.
 pub fn all_auto() -> Result<(), ApplyError> {
+    let mut first_error = None;
     for f in fans::fans() {
-        write(&f, 0)?;
+        if let Err(e) = write(&f, 0) {
+            first_error.get_or_insert(e);
+        }
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
 }
 
 /// Runs every fan at its maximum. Always safe for temperature.

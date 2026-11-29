@@ -17,3 +17,4 @@ legion-config.workspace = true
 # Software rendering only: a GPU renderer could wake the discrete NVIDIA GPU
 # just to draw a few numbers, which is exactly what this project avoids.
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "x11", "wayland", "smol"] }
+libc = "0.2"

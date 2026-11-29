@@ -143,6 +143,9 @@ fn apply(applier: &Applier, bounds: &PowerBounds, mode: &str, limits: ModeLimits
 }
 
 fn main() -> ExitCode {
+    // First of all: a reload request that arrives while starting up must not
+    // kill the daemon, which is SIGHUP's default action.
+    install_signal_handlers();
     let opts = match parse_options() {
         Ok(o) => o,
         Err(e) => {
@@ -199,7 +202,6 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    install_signal_handlers();
     let mut fans = FanGovernor::new(cfg.fan.clone(), opts.dry_run);
     // One short tick for everything: a fan curve needs it, and so does the
     // window when it is open. An idle 2 s poll timeout costs nothing.
@@ -244,22 +246,23 @@ fn main() -> ExitCode {
                 // sysfs can wake the waiter more than once for a single switch.
                 // Re-applying identical limits is harmless but makes the log
                 // read as if the mode changed twice, so skip the no-op.
-                if mode == current {
-                    if let Some(l) = cfg.for_mode(&current) {
+                // It must not skip the rest of the loop either: something that
+                // rewrites the profile often would otherwise starve the fans.
+                let unchanged = mode == current
+                    && cfg.for_mode(&current).is_some_and(|l| {
                         let now = applier.read();
-                        let same = matches!(now.pl1_w, Some(v) if (v - l.pl1_w).abs() < 1.0)
-                            && matches!(now.pl2_w, Some(v) if (v - l.pl2_w).abs() < 1.0);
-                        if same {
-                            continue;
-                        }
+                        matches!(now.pl1_w, Some(v) if (v - l.pl1_w).abs() < 1.0)
+                            && matches!(now.pl2_w, Some(v) if (v - l.pl2_w).abs() < 1.0)
+                    });
+                if !unchanged {
+                    if mode != current {
+                        println!("mode changed to {mode}");
+                        current = mode;
                     }
-                } else {
-                    println!("mode changed to {mode}");
-                    current = mode;
-                }
-                match cfg.for_mode(&current) {
-                    Some(l) => apply(&applier, &bounds, &current, l, opts.dry_run),
-                    None => println!("{current}: no limits configured, leaving it alone"),
+                    match cfg.for_mode(&current) {
+                        Some(l) => apply(&applier, &bounds, &current, l, opts.dry_run),
+                        None => println!("{current}: no limits configured, leaving it alone"),
+                    }
                 }
             }
             // Timed out (or interrupted by a signal).

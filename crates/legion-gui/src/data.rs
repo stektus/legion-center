@@ -9,7 +9,8 @@
 use legion_config::Config;
 use legion_hal::battery::{self, Battery};
 use legion_hal::{cpu, dmi::Dmi, fans, gpu, profile::Profiles, rapl, thermal};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const STATE_FILE: &str = "/run/legion-center/state";
 
@@ -56,7 +57,8 @@ impl Machine {
 pub struct Measured {
     pub package_w: Option<f64>,
     pub avg_mhz: Option<f64>,
-    pub limited_by: String,
+    /// `None` when the CPU's reasons could not be read at all.
+    pub limited_by: Option<String>,
     pub thermal_trip_c: Option<u32>,
     pub fan: String,
 }
@@ -73,14 +75,15 @@ pub fn read_measured() -> Option<Measured> {
             "updated" => updated = v.parse().unwrap_or(0),
             "package_w" => m.package_w = v.parse().ok(),
             "avg_mhz" => m.avg_mhz = v.parse().ok(),
-            "limited_by" => m.limited_by = v.to_string(),
+            "limited_by" => m.limited_by = Some(v.to_string()),
             "thermal_trip_c" => m.thermal_trip_c = v.parse().ok(),
             "fan" => m.fan = v.to_string(),
             _ => {}
         }
     }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-    (now.saturating_sub(updated) <= STALE_AFTER_S).then_some(m)
+    // A timestamp from the future (the clock was set back) is not live either.
+    (updated <= now + 1 && now - updated.min(now) <= STALE_AFTER_S).then_some(m)
 }
 
 #[derive(Debug, Clone)]
@@ -89,8 +92,28 @@ pub enum Gpu {
     /// Sleeping. Deliberately not woken just to be looked at.
     Asleep,
     Awake(gpu::GpuStatus),
-    /// Awake, but nvidia-smi gave no answer.
-    Unknown,
+    /// Awake, but no figures yet: why, in a few words.
+    Unknown(&'static str),
+}
+
+/// The last answer from `nvidia-smi`: `None` until the first one arrives,
+/// then `Some(None)` when it gave nothing.
+pub type GpuCache = Arc<Mutex<Option<Option<gpu::GpuStatus>>>>;
+
+/// Asks `nvidia-smi` every two seconds in a thread of its own, so a slow or
+/// hung call never stalls the window. It asks only while the GPU is already
+/// awake, as everywhere else.
+pub fn watch_gpu() -> GpuCache {
+    let cache: GpuCache = Arc::new(Mutex::new(None));
+    let shared = Arc::clone(&cache);
+    std::thread::spawn(move || loop {
+        let answer = if gpu::is_awake() { gpu::status() } else { None };
+        if let Ok(mut c) = shared.lock() {
+            *c = Some(answer);
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    });
+    cache
 }
 
 #[derive(Debug, Clone)]
@@ -121,9 +144,9 @@ pub fn daemon_running() -> bool {
         })
 }
 
-/// Reads the current state. The GPU is asked only when `ask_gpu` is set, so
-/// the caller can query it less often than everything else.
-pub fn read_live(ask_gpu: bool, previous_gpu: &Gpu) -> Live {
+/// Reads the current state. Everything here is a quick sysfs read; the GPU's
+/// figures come from the cache [`watch_gpu`] keeps.
+pub fn read_live(gpu_cache: &GpuCache) -> Live {
     let profiles = Profiles::read();
     let mode = profiles
         .class_active
@@ -140,8 +163,11 @@ pub fn read_live(ask_gpu: bool, previous_gpu: &Gpu) -> Live {
     let fan_list = fans::fans();
     let gpu = match gpu::runtime_status().as_deref() {
         None => Gpu::Absent,
-        Some("active") if ask_gpu => gpu::status().map_or(Gpu::Unknown, Gpu::Awake),
-        Some("active") => previous_gpu.clone(),
+        Some("active") => match gpu_cache.lock().ok().and_then(|c| c.clone()) {
+            None => Gpu::Unknown("asking…"),
+            Some(None) => Gpu::Unknown("awake, but nvidia-smi did not answer"),
+            Some(Some(s)) => Gpu::Awake(s),
+        },
         Some(_) => Gpu::Asleep,
     };
 

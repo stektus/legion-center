@@ -3,6 +3,10 @@ Description=Lenovo Legion power limits, following the hardware mode switch
 Documentation=https://github.com/stektus/legion-center
 After=multi-user.target
 ConditionPathExists=/sys/class/powercap/intel-rapl-mmio:0
+# A configuration it cannot use makes it exit; give up after a few tries
+# instead of restarting every five seconds for ever.
+StartLimitIntervalSec=120
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -17,14 +21,30 @@ Restart=on-failure
 RuntimeDirectory=legion-center
 RuntimeDirectoryMode=0755
 RestartSec=5
-# It only writes power limits; nothing else needs to be reachable.
+# It writes power limits, fan targets and the charging policy in /sys, reads
+# MSRs, and publishes a small file in /run. Nothing else is needed: the rest of
+# the file system is read-only to it, there is no network, and of root's
+# capabilities only raw I/O (for /dev/cpu/*/msr) is kept. /sys and /dev stay
+# writable on purpose, so no ProtectKernelTunables and no PrivateDevices.
+ProtectSystem=strict
 ProtectHome=yes
+PrivateTmp=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
-RestrictAddressFamilies=
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
 PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
 MemoryDenyWriteExecute=yes
 NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_RAWIO
+UMask=0022
 
 [Install]
 WantedBy=multi-user.target

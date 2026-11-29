@@ -89,8 +89,9 @@ impl Config {
                 ));
                 continue;
             }
-            match (nums[0].parse::<f64>(), nums[1].parse::<f64>()) {
-                (Ok(pl1), Ok(pl2)) => {
+            let watts = |s: &str| s.parse::<f64>().ok().filter(|w| w.is_finite() && *w > 0.0);
+            match (watts(nums[0]), watts(nums[1])) {
+                (Some(pl1), Some(pl2)) => {
                     cfg.modes.insert(
                         mode.trim().to_string(),
                         ModeLimits {
@@ -100,7 +101,7 @@ impl Config {
                     );
                 }
                 _ => cfg.problems.push(format!(
-                    "line {}: '{}' is not two numbers",
+                    "line {}: '{}' is not two positive numbers of watts",
                     n + 1,
                     values.trim()
                 )),
@@ -137,6 +138,15 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nonsense_watts_are_refused() {
+        for bad in ["NaN NaN", "inf 100", "-5 100", "0 100", "70 nan"] {
+            let cfg = Config::parse(&format!("balanced = {bad}\n"));
+            assert!(cfg.for_mode("balanced").is_none(), "{bad} was accepted");
+            assert_eq!(cfg.problems.len(), 1, "{bad}");
+        }
+    }
 
     #[test]
     fn fan_defaults_to_auto_and_parses_curve() {

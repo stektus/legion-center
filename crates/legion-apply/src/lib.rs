@@ -157,6 +157,22 @@ impl Applier {
             v
         };
 
+        // Not a number, infinite, zero or negative is never a power limit, and
+        // NaN would slip past every comparison below.
+        let sane = |v: Option<f64>, label: &str, notes: &mut Vec<String>| match v {
+            Some(w) if !(w.is_finite() && w > 0.0) => {
+                notes.push(format!(
+                    "{label} {w} is not a usable number of watts, ignored"
+                ));
+                None
+            }
+            other => other,
+        };
+        let req = Request {
+            pl1_w: sane(req.pl1_w, "PL1", &mut plan.notes),
+            pl2_w: sane(req.pl2_w, "PL2", &mut plan.notes),
+        };
+
         if let Some(v) = req.pl1_w {
             plan.pl1_w = Some(clamp(
                 v,
@@ -188,6 +204,18 @@ impl Applier {
                      sustained limit; raising PL2 to {a:.0} W"
                 ));
                 plan.pl2_w = Some(a);
+                // A firmware whose PL1 ceiling is above its PL2 ceiling would
+                // now have PL2 over its own maximum; bring both down to it.
+                if let Some(max) = &bounds.pl2_max {
+                    if a > max.watts {
+                        plan.notes.push(format!(
+                            "PL2 cannot exceed {:.0} W ({}); PL1 lowered to match",
+                            max.watts, max.source
+                        ));
+                        plan.pl1_w = Some(max.watts);
+                        plan.pl2_w = Some(max.watts);
+                    }
+                }
             }
         }
 
@@ -216,6 +244,14 @@ impl Applier {
 
         for (name, value) in order {
             let Some(watts) = value else { continue };
+            // The last line of defence: whatever the caller did, never write a
+            // value that is not a positive, finite number of watts.
+            if !(watts.is_finite() && watts > 0.0) {
+                return Err(ApplyError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing to write {watts} W as {name}"),
+                )));
+            }
             let Some(index) = self.index_of(name) else {
                 continue;
             };

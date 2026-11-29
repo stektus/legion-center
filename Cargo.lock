@@ -1217,6 +1217,7 @@ dependencies = [
  "legion-config",
  "legion-hal",
  "legion-verify",
+ "libc",
 ]
 
 [[package]]
@@ -1230,6 +1231,7 @@ dependencies = [
  "iced",
  "legion-config",
  "legion-hal",
+ "libc",
 ]
 
 [[package]]

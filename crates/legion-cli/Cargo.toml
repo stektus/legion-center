@@ -16,3 +16,4 @@ legion-hal.workspace = true
 legion-config.workspace = true
 legion-apply.workspace = true
 legion-verify.workspace = true
+libc = "0.2"

@@ -4,7 +4,9 @@
  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
 <!--
   Lets the legion-center window change power limits, the fan curve and the
-  charging policy through `pkexec /usr/bin/legionc`.
+  charging policy through `pkexec /usr/bin/legionc`. Run that way, legionc
+  accepts only `config import -` and `battery charge fast|standard|long-life`;
+  every other writing command needs sudo.
 
   The local user at the machine authenticates once and is not asked again for
   a few minutes (auth_admin_keep). Everyone else always needs an admin

@@ -15,10 +15,11 @@ mod data;
 mod style;
 mod tune;
 
-use data::{Gpu, Live, Machine};
+use data::{Gpu, GpuCache, Live, Machine};
 use iced::widget::{button, column, container, progress_bar, row, scrollable, space, text};
 use iced::{Alignment, Color, Element, Length, Subscription, Task};
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -63,18 +64,44 @@ const CHARGE: [(&str, &str); 3] = [
     ("Long_Life", "Conservation"),
 ];
 
+/// What a privileged change came to.
+#[derive(Debug, Clone)]
+pub enum Outcome {
+    /// Done, and in force.
+    Done(String),
+    /// Saved, but not in force yet.
+    Saved(String),
+    Failed(String),
+}
+
+/// Which privileged change is under way. One at a time, so two of them can
+/// never race to rewrite the configuration file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Apply,
+    Charge,
+}
+
 struct App {
     machine: Machine,
     live: Live,
-    ticks: u64,
+    gpu: GpuCache,
     note: Option<String>,
     page: Page,
     bounds: tune::Bounds,
     draft: tune::Draft,
-    /// Outcome of the last Apply: (succeeded, what to say).
-    status: Option<(bool, String)>,
+    /// Outcome of the last Apply on the Tune page.
+    status: Option<Outcome>,
     /// Set while pkexec and legionc run; the answer arrives here.
-    applying: Option<mpsc::Receiver<(bool, String)>>,
+    pending: Option<(Kind, mpsc::Receiver<Outcome>)>,
+}
+
+/// Set by SIGUSR1, which the tray sends for "Tune limits and fans…", so an
+/// open window turns to that page instead of being closed and reopened.
+static SHOW_TUNE: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_show_tune(_: libc::c_int) {
+    SHOW_TUNE.store(true, Ordering::SeqCst);
 }
 
 #[derive(Debug, Clone)]
@@ -92,11 +119,19 @@ enum Message {
 }
 
 fn boot() -> App {
+    // Safety: the handler only stores to an atomic, which is signal safe.
+    unsafe {
+        libc::signal(
+            libc::SIGUSR1,
+            on_show_tune as extern "C" fn(libc::c_int) as libc::sighandler_t,
+        );
+    }
     let bounds = tune::Bounds::read();
+    let gpu = data::watch_gpu();
     App {
         machine: Machine::read(),
-        live: data::read_live(true, &Gpu::Absent),
-        ticks: 0,
+        live: data::read_live(&gpu),
+        gpu,
         note: None,
         // `legion-center --tune` opens straight on the Tune page.
         page: if std::env::args().any(|a| a == "--tune") {
@@ -107,46 +142,64 @@ fn boot() -> App {
         draft: tune::Draft::load(&bounds),
         bounds,
         status: None,
-        applying: None,
+        pending: None,
     }
 }
 
-/// Installs a configuration through `pkexec legionc config import -`, in a
-/// thread, so the window keeps drawing while the password dialog is open.
-fn install_config(text: String) -> mpsc::Receiver<(bool, String)> {
+/// Runs `pkexec /usr/bin/legionc ARGS` in a thread, so the window keeps
+/// drawing while the password dialog is open, and says what came of it.
+/// `stdin` is fed to legionc; `done` is what to say when all went well.
+fn privileged(
+    args: &'static [&'static str],
+    stdin: Option<String>,
+    done: &'static str,
+) -> mpsc::Receiver<Outcome> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let child = std::process::Command::new("pkexec")
-            .args(["/usr/bin/legionc", "config", "import", "-"])
-            .stdin(std::process::Stdio::piped())
+            .arg("/usr/bin/legionc")
+            .args(args)
+            .stdin(if stdin.is_some() {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::null()
+            })
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn();
         let result = match child {
-            Err(e) => (false, format!("could not start pkexec: {e}")),
+            Err(e) => Outcome::Failed(format!("could not start pkexec: {e}")),
             Ok(mut child) => {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(text.as_bytes());
+                if let (Some(mut pipe), Some(text)) = (child.stdin.take(), stdin) {
+                    let _ = pipe.write_all(text.as_bytes());
                 }
                 match child.wait_with_output() {
-                    Err(e) => (false, format!("pkexec failed: {e}")),
-                    Ok(out) => {
-                        let said = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
-                        match out.status.code() {
-                            Some(0) => {
-                                (true, "Applied — legiond picked up the new settings".into())
-                            }
-                            // pkexec: 126 dismissed, 127 not authorised.
-                            Some(126) => {
-                                (false, "Not applied: authentication was cancelled".into())
-                            }
-                            Some(127) => (false, "Not applied: not authorised".into()),
-                            _ => {
-                                let err = said(&out.stderr);
-                                (false, format!("Not applied: {}", err.replace('\n', " ")))
-                            }
+                    Err(e) => Outcome::Failed(format!("pkexec failed: {e}")),
+                    Ok(out) => match out.status.code() {
+                        Some(0) => Outcome::Done(done.into()),
+                        // legionc: installed, but legiond is not running.
+                        Some(3) => Outcome::Saved(
+                            "Saved. legiond is not running, so nothing changes until it starts \
+                             (systemctl enable --now legiond)."
+                                .into(),
+                        ),
+                        Some(126) => {
+                            Outcome::Failed("Not changed: authentication was cancelled".into())
                         }
-                    }
+                        // pkexec gives 127 both when refused and when there is
+                        // no authentication agent to ask the password with.
+                        Some(127) => Outcome::Failed(
+                            "Not changed: not authorised, or no authentication agent is running \
+                             to ask for the password"
+                                .into(),
+                        ),
+                        _ => {
+                            let err = String::from_utf8_lossy(&out.stderr)
+                                .trim()
+                                .replace('\n', " ");
+                            Outcome::Failed(format!("Not changed: {err}"))
+                        }
+                    },
                 }
             }
         };
@@ -171,25 +224,38 @@ fn spawn(program: &str, args: &[&str]) -> Result<(), String> {
 fn update(app: &mut App, message: Message) -> Task<Message> {
     match message {
         Message::Tick => {
-            app.ticks += 1;
-            // nvidia-smi costs a process start; once every two seconds is enough.
-            let ask_gpu = app.ticks % 2 == 0;
-            app.live = data::read_live(ask_gpu, &app.live.gpu);
-            if let Some(rx) = &app.applying {
-                if let Ok((ok, said)) = rx.try_recv() {
-                    app.applying = None;
-                    if ok {
-                        // Start again from what is now installed.
+            app.live = data::read_live(&app.gpu);
+            if SHOW_TUNE.swap(false, Ordering::SeqCst) {
+                app.page = Page::Tune;
+            }
+            let answer = app
+                .pending
+                .as_ref()
+                .and_then(|(kind, rx)| rx.try_recv().ok().map(|o| (*kind, o)));
+            if let Some((kind, outcome)) = answer {
+                app.pending = None;
+                if !matches!(outcome, Outcome::Failed(_)) {
+                    // The file changed: start again from what is now installed.
+                    // A draft with unapplied edits is kept, though.
+                    if kind == Kind::Apply || !app.draft.dirty {
                         app.draft = tune::Draft::load(&app.bounds);
-                        app.machine = Machine::read();
                     }
-                    app.status = Some((ok, said));
+                    app.machine = Machine::read();
+                }
+                match kind {
+                    Kind::Apply => app.status = Some(outcome),
+                    Kind::Charge => {
+                        app.note = match outcome {
+                            Outcome::Failed(s) => Some(format!("Charging policy: {s}")),
+                            _ => None,
+                        }
+                    }
                 }
             }
         }
         Message::ShowPage(p) => app.page = p,
-        Message::Pl1(i, v) => app.draft.set_pl1(i, v),
-        Message::Pl2(i, v) => app.draft.set_pl2(i, v),
+        Message::Pl1(i, v) => app.draft.set_pl1(i, v, &app.bounds),
+        Message::Pl2(i, v) => app.draft.set_pl2(i, v, &app.bounds),
         Message::Fan(f) => app.draft.set_fan(f),
         Message::Point(i, v) => app.draft.set_point(i, v, &app.bounds),
         Message::Revert => {
@@ -197,21 +263,31 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             app.status = None;
         }
         Message::Apply => {
-            if app.applying.is_none() {
+            if app.pending.is_none() {
                 app.status = None;
-                app.applying = Some(install_config(app.draft.render_current()));
+                // Rendered now, after anything else that changed the file has
+                // finished, since only one change runs at a time.
+                let rx = privileged(
+                    &["config", "import", "-"],
+                    Some(app.draft.render_current()),
+                    "Applied — legiond picked up the new settings",
+                );
+                app.pending = Some((Kind::Apply, rx));
             }
         }
         Message::SetMode(ppd) => {
             app.note = spawn("powerprofilesctl", &["set", ppd]).err();
         }
         Message::SetCharge(kind) => {
-            let arg = match kind {
-                "Fast" => "fast",
-                "Long_Life" => "long-life",
-                _ => "standard",
-            };
-            app.note = spawn("pkexec", &["/usr/bin/legionc", "battery", "charge", arg]).err();
+            if app.pending.is_none() {
+                let args: &'static [&'static str] = match kind {
+                    "Fast" => &["battery", "charge", "fast"],
+                    "Long_Life" => &["battery", "charge", "long-life"],
+                    _ => &["battery", "charge", "standard"],
+                };
+                app.note = None;
+                app.pending = Some((Kind::Charge, privileged(args, None, "")));
+            }
         }
     }
     Task::none()
@@ -363,10 +439,9 @@ fn modes(app: &App) -> Element<'_, Message> {
 fn stats(app: &App) -> Element<'_, Message> {
     let l = &app.live;
     let m = l.measured.as_ref();
-    let trip = m
-        .and_then(|m| m.thermal_trip_c)
-        .map(f64::from)
-        .unwrap_or(97.0);
+    let trip_known = m.and_then(|m| m.thermal_trip_c).map(f64::from);
+    // Only the scale of the bar when the real trip point is unknown.
+    let trip = trip_known.unwrap_or(100.0);
 
     // CPU power: measured next to the limit that applies.
     let pkg = m.and_then(|m| m.package_w);
@@ -411,7 +486,10 @@ fn stats(app: &App) -> Element<'_, Message> {
                     .unwrap_or_else(|| "—".into()),
                 style::heat(t, trip)
             ),
-            sub(format!("protection at {trip:.0} °C")),
+            sub(match trip_known {
+                Some(t) => format!("protection at {t:.0} °C"),
+                None => "protection point not known".into(),
+            }),
             meter(t, trip, style::heat(t, trip)),
         ]
         .spacing(8),
@@ -450,10 +528,10 @@ fn stats(app: &App) -> Element<'_, Message> {
                 sub("not woken just to be looked at".into()),
             ]
             .spacing(8),
-            Gpu::Unknown => column![
+            Gpu::Unknown(why) => column![
                 label("GPU"),
                 big("—".into(), style::FAINT),
-                sub("awake, but did not answer".into()),
+                sub(why.to_string()),
             ]
             .spacing(8),
             Gpu::Absent => column![label("GPU"), big("None".into(), style::FAINT)].spacing(8),
@@ -465,13 +543,19 @@ fn stats(app: &App) -> Element<'_, Message> {
 
 fn insight(app: &App) -> Element<'_, Message> {
     let (colour, line) = match &app.live.measured {
-        Some(m) => {
-            let thermal = m.limited_by.contains("thermal") || m.limited_by.contains("PROCHOT");
-            (
-                if thermal { style::WARN } else { style::TEXT },
-                data::explain_limit(&m.limited_by, m.package_w, app.live.pl1_w),
-            )
-        }
+        Some(m) => match &m.limited_by {
+            Some(raw) => {
+                let thermal = raw.contains("thermal") || raw.contains("PROCHOT");
+                (
+                    if thermal { style::WARN } else { style::TEXT },
+                    data::explain_limit(raw, m.package_w, app.live.pl1_w),
+                )
+            }
+            None => (
+                style::MUTED,
+                "The CPU's reasons cannot be read here (is the msr module loaded?)".to_string(),
+            ),
+        },
         None => (
             style::MUTED,
             "Start legiond to see what is holding the CPU back".to_string(),
@@ -573,7 +657,13 @@ fn view(app: &App) -> Element<'_, Message> {
         ]
         .spacing(18)
         .into(),
-        Page::Tune => tune::view(&app.draft, &app.bounds, &app.status, app.applying.is_some()),
+        Page::Tune => tune::view(
+            &app.draft,
+            &app.bounds,
+            &app.status,
+            matches!(app.pending, Some((Kind::Apply, _))),
+            app.pending.is_some(),
+        ),
     };
     let mut page = column![header(app), body].spacing(18).padding(28);
     if let Some(n) = &app.note {

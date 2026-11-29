@@ -98,8 +98,7 @@ impl Publisher {
             .msr
             .as_ref()
             .and_then(|m| m.read_any(msr::reg::CORE_PERF_LIMIT_REASONS).ok())
-            .map(|v| msr::limit_reasons(v).now.join(", "))
-            .unwrap_or_default();
+            .map(|v| msr::limit_reasons(v).now.join(", "));
         let trip = self
             .msr
             .as_ref()
@@ -123,7 +122,11 @@ impl Publisher {
         put("pl2_w", fmt(info.pl2_w));
         put("package_w", fmt(watts));
         put("avg_mhz", fmt(mhz));
-        put("limited_by", reasons);
+        // Left out when the MSR could not be read, so the window can tell
+        // "nothing holds it back" from "nothing says".
+        if let Some(r) = reasons {
+            put("limited_by", r);
+        }
         put(
             "thermal_trip_c",
             trip.map(|t| t.to_string()).unwrap_or_default(),

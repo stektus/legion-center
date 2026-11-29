@@ -1,15 +1,80 @@
 //! legionc — command line front end.
 //!
-//! Today it only reads. `report` prints what the machine is configured to do;
-//! `watch` prints what it actually does, which is not the same thing and is
-//! the whole reason this tool exists.
+//! `report` prints what the machine is configured to do; `watch` prints what
+//! it actually does, which is not the same thing and is the whole reason this
+//! tool exists. The writing commands need root.
 
 use legion_hal::{cpu, msr, rapl, Machine};
-use std::io::Write;
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+/// Longest a fan or load test may run. Long enough to reach a steady state,
+/// short enough that a forgotten terminal does not hold the machine.
+const MAX_TEST_SECS: u64 = 600;
+
+/// Set by Ctrl+C, a closed terminal or SIGTERM while a test runs, so the test
+/// ends through its normal path and puts the fans or limits back.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
+
+/// Without this, the default action of these signals kills the process on
+/// the spot and nothing is restored — a fixed fan speed would stay behind.
+fn catch_signals() {
+    let h = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    // Safety: the handler only stores to an atomic, which is signal safe.
+    unsafe {
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+            libc::signal(sig, h);
+        }
+    }
+}
+
+/// Sleeps up to `d`, waking early if a test was interrupted. Returns whether
+/// to carry on.
+fn nap(d: Duration) -> bool {
+    let end = Instant::now() + d;
+    while Instant::now() < end {
+        if STOP.load(Ordering::SeqCst) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    !STOP.load(Ordering::SeqCst)
+}
+
+/// Through pkexec the window may do exactly two things: install a
+/// configuration from stdin, and set the charging policy. The polkit
+/// permission is kept for a few minutes after a password, so anything wider
+/// would hand every process in the session a root `fan test`, `set` or a
+/// root read of any file through `config check PATH`. Everything else needs
+/// sudo.
+fn allowed_through_pkexec(args: &[String]) -> bool {
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    matches!(
+        a.as_slice(),
+        ["config", "import", "-"] | ["battery", "charge", "fast" | "standard" | "long-life"]
+    )
+}
+
 fn main() {
+    // pkexec passes the caller's umask on; a permissive one would make the
+    // root configuration writable by everyone.
+    // Safety: umask cannot fail.
+    unsafe {
+        libc::umask(0o022);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if std::env::var_os("PKEXEC_UID").is_some() && !allowed_through_pkexec(&args) {
+        eprintln!(
+            "through pkexec only `config import -` and `battery charge` are allowed; \
+             use sudo for the rest"
+        );
+        std::process::exit(126);
+    }
     let cmd = args.first().map(String::as_str).unwrap_or("report");
     match cmd {
         "report" => report(),
@@ -56,7 +121,8 @@ fn usage() {
     println!("A fixed fan speed is NOT overridden by firmware, so `fan test` always");
     println!("returns to auto and drops out at 90 C. For a lasting curve use legiond.");
     println!();
-    println!("`test` always puts the old values back. `set` keeps them until reboot.");
+    println!("`test` always puts the old values back, also on Ctrl+C. `set` keeps them");
+    println!("until reboot. Tests run at most {MAX_TEST_SECS} s.");
     println!("Writing and measuring need root. Add --battery to allow it off mains.");
 }
 
@@ -473,7 +539,16 @@ fn battery_cmd(args: &[String]) {
             // legiond applies the configured policy at every start, so a choice
             // made here but not written there would be undone at the next boot.
             let path = legion_config::DEFAULT_PATH;
-            let text = std::fs::read_to_string(path).unwrap_or_default();
+            // A file that exists but cannot be read must not be replaced by
+            // a single `charge` line: that would throw the limits away.
+            let text = match std::fs::read_to_string(path) {
+                Ok(t) => t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(e) => {
+                    eprintln!("set, but not saved: cannot read {path}: {e}");
+                    std::process::exit(1);
+                }
+            };
             let updated = legion_config::edit::set(&text, "charge", charge_word(&t));
             if updated != text {
                 if let Err(e) = install_text(path, &updated) {
@@ -481,7 +556,9 @@ fn battery_cmd(args: &[String]) {
                     std::process::exit(1);
                 }
                 println!("saved in {path}");
-                reload_daemon();
+                // The policy is already in force; legiond only needs to know
+                // so that its own copy matches.
+                let _ = reload_daemon();
             }
         }
         Some("usb") => {
@@ -656,11 +733,15 @@ fn fan_test(args: &[String]) {
         .position(|a| a == "-s" || a == "--seconds")
         .and_then(|i| args.get(i + 1))
         .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(20);
+        .unwrap_or(20)
+        .min(MAX_TEST_SECS);
 
+    catch_signals();
     let written = match legion_apply::fans::all_fixed(rpm) {
         Ok(w) => w,
         Err(e) => {
+            // One fan may already be fixed when the next one fails.
+            let _ = legion_apply::fans::all_auto();
             eprintln!("{e}");
             std::process::exit(1);
         }
@@ -671,7 +752,10 @@ fn fan_test(args: &[String]) {
     }
     let start = Instant::now();
     while start.elapsed().as_secs() < secs {
-        std::thread::sleep(Duration::from_secs(2));
+        if !nap(Duration::from_secs(2)) {
+            println!("interrupted, ending the test");
+            break;
+        }
         let t = legion_hal::thermal::package_temp_c();
         let rpm: Vec<String> = legion_hal::fans::fans()
             .iter()
@@ -726,9 +810,24 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 .and_then(|v| v.parse::<f64>().map_err(|e| format!("{flag}: {e}")))
         };
         match flag.as_str() {
-            "--pl1" => a.pl1 = Some(value()?),
-            "--pl2" => a.pl2 = Some(value()?),
-            "--seconds" | "-s" => a.seconds = value()? as u64,
+            "--pl1" | "--pl2" => {
+                let w = value()?;
+                if !(w.is_finite() && w > 0.0) {
+                    return Err(format!("{flag}: {w} is not a number of watts"));
+                }
+                if flag == "--pl1" {
+                    a.pl1 = Some(w);
+                } else {
+                    a.pl2 = Some(w);
+                }
+            }
+            "--seconds" | "-s" => {
+                let v = value()?;
+                if !(v.is_finite() && v >= 1.0) {
+                    return Err(format!("{flag}: {v} is not a number of seconds"));
+                }
+                a.seconds = (v as u64).min(MAX_TEST_SECS);
+            }
             "--battery" => a.allow_battery = true,
             "--verify" => a.verify = true,
             other => return Err(format!("unknown option {other}")),
@@ -784,6 +883,9 @@ fn apply_cmd(args: &[String], revert: bool) {
     if a.pl1.is_none() && a.pl2.is_none() {
         eprintln!("nothing to do: pass --pl1 and/or --pl2 in watts");
         std::process::exit(2);
+    }
+    if revert || a.verify {
+        catch_signals();
     }
 
     let applier = match legion_apply::Applier::new() {
@@ -841,6 +943,7 @@ fn apply_cmd(args: &[String], revert: bool) {
 fn verify_cmd(seconds: u64) {
     let cfg = legion_verify::Config {
         seconds,
+        cancel: Some(&STOP),
         ..Default::default()
     };
     println!(
@@ -987,11 +1090,25 @@ fn in_range(
     above && below
 }
 
+/// A configuration is a few hundred bytes; anything far larger is a mistake.
+const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+
 fn read_source(src: &str) -> String {
+    let read = |r: &mut dyn Read| -> std::io::Result<String> {
+        let mut s = String::new();
+        r.take(MAX_CONFIG_BYTES + 1).read_to_string(&mut s)?;
+        if s.len() as u64 > MAX_CONFIG_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("larger than {MAX_CONFIG_BYTES} bytes"),
+            ));
+        }
+        Ok(s)
+    };
     let r = if src == "-" {
-        std::io::read_to_string(std::io::stdin())
+        read(&mut std::io::stdin())
     } else {
-        std::fs::read_to_string(src)
+        std::fs::File::open(src).and_then(|mut f| read(&mut f))
     };
     r.unwrap_or_else(|e| {
         eprintln!("cannot read {src}: {e}");
@@ -1002,38 +1119,60 @@ fn read_source(src: &str) -> String {
 /// Replaces the configuration file atomically, keeping the previous version
 /// as `.bak`.
 fn install_text(path: &str, text: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = || std::fs::Permissions::from_mode(0o644);
     if std::path::Path::new(path).exists() {
-        std::fs::copy(path, format!("{path}.bak"))?;
+        let bak = format!("{path}.bak");
+        std::fs::copy(path, &bak)?;
+        std::fs::set_permissions(&bak, mode())?;
     }
     let tmp = format!("{path}.new");
-    std::fs::write(&tmp, text)
-        .and_then(|_| std::fs::rename(&tmp, path))
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
+    let write = || -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        // Explicit, whatever the umask: root's configuration, readable by
+        // the window, writable by root alone.
+        f.set_permissions(mode())?;
+        f.write_all(text.as_bytes())?;
+        // On disk before it replaces the old file, so a power cut leaves
+        // one or the other, never an empty file.
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        if let Some(dir) = std::path::Path::new(path).parent() {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        Ok(())
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
-/// Asks a running legiond to re-read its configuration.
-fn reload_daemon() {
-    let pid = std::fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .find(|e| {
-            std::fs::read_to_string(e.path().join("comm"))
-                .map(|c| c.trim() == "legiond")
-                .unwrap_or(false)
-        })
-        .and_then(|e| e.file_name().to_str().map(String::from));
-    match pid {
-        Some(pid) => match std::process::Command::new("kill")
-            .args(["-HUP", &pid])
-            .status()
-        {
-            Ok(s) if s.success() => println!("legiond reloaded"),
-            _ => eprintln!("could not signal legiond (pid {pid}); restart it to apply"),
-        },
-        None => println!("legiond is not running; the new configuration applies when it starts"),
+/// Asks the legiond service to re-read its configuration. Goes through
+/// systemd, which knows the daemon's real pid; looking a process up by name
+/// would let any user's process called `legiond` take the signal instead.
+/// Returns whether legiond is running and was asked.
+fn reload_daemon() -> bool {
+    const SYSTEMCTL: &str = "/usr/bin/systemctl";
+    let active = std::process::Command::new(SYSTEMCTL)
+        .args(["is-active", "--quiet", "legiond.service"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !active {
+        println!("legiond is not running; the configuration applies when it starts");
+        return false;
+    }
+    match std::process::Command::new(SYSTEMCTL)
+        .args(["reload", "legiond.service"])
+        .status()
+    {
+        Ok(s) if s.success() => {
+            println!("legiond reloaded");
+            true
+        }
+        _ => {
+            eprintln!("could not reload legiond; restart it to apply");
+            false
+        }
     }
 }
 
@@ -1071,7 +1210,11 @@ fn config_cmd(args: &[String]) {
                 std::process::exit(1);
             }
             println!("installed {path} (previous kept as {path}.bak)");
-            reload_daemon();
+            if !reload_daemon() {
+                // Installed, but nothing changed on the machine yet: the window
+                // says so instead of "applied".
+                std::process::exit(3);
+            }
         }
         Some(other) => {
             eprintln!("unknown config command {other}: use show, check or import");

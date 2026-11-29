@@ -31,7 +31,9 @@ impl Curve {
                 .ok_or_else(|| format!("'{tok}' is not temperature:rpm"))?;
             let t: f64 = t
                 .parse()
-                .map_err(|_| format!("'{t}' is not a temperature"))?;
+                .ok()
+                .filter(|t: &f64| t.is_finite())
+                .ok_or_else(|| format!("'{t}' is not a temperature"))?;
             let r: u64 = r.parse().map_err(|_| format!("'{r}' is not an rpm"))?;
             points.push((t, r));
         }

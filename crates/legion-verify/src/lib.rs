@@ -10,6 +10,7 @@ pub mod load;
 use legion_hal::msr::{self, Msr};
 use legion_hal::{cpu, rapl, thermal};
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -20,6 +21,9 @@ pub struct Config {
     /// Abort early above this package temperature. The firmware trips long
     /// before this; the check exists so a test never sits at the edge.
     pub abort_above_c: f64,
+    /// When set, the run ends at the next sample, so a caller's Ctrl+C
+    /// handler can stop the load and let the caller restore what it changed.
+    pub cancel: Option<&'static AtomicBool>,
 }
 
 impl Default for Config {
@@ -29,6 +33,7 @@ impl Default for Config {
             threads: cpu::online_cpus().len().max(1),
             sample_every: Duration::from_secs(2),
             abort_above_c: 95.0,
+            cancel: None,
         }
     }
 }
@@ -57,6 +62,7 @@ pub struct Report {
     pub power_limited: bool,
     pub thermally_limited: bool,
     pub aborted_hot: bool,
+    pub interrupted: bool,
 }
 
 impl Report {
@@ -64,6 +70,9 @@ impl Report {
     pub fn verdict(&self) -> String {
         if self.aborted_hot {
             return "stopped early on temperature".into();
+        }
+        if self.interrupted {
+            return "interrupted".into();
         }
         match (self.power_limited, self.thermally_limited) {
             (true, false) => {
@@ -104,6 +113,8 @@ pub fn run(cfg: &Config) -> io::Result<Report> {
     let start = Instant::now();
     let mut samples = Vec::new();
     let mut aborted_hot = false;
+    let mut interrupted = false;
+    let cancelled = || cfg.cancel.is_some_and(|c| c.load(Ordering::SeqCst));
 
     // Let the counters advance before the first reading.
     std::thread::sleep(cfg.sample_every);
@@ -114,6 +125,10 @@ pub fn run(cfg: &Config) -> io::Result<Report> {
 
     while start.elapsed().as_secs() < cfg.seconds {
         std::thread::sleep(cfg.sample_every);
+        if cancelled() {
+            interrupted = true;
+            break;
+        }
         let watts = energy.sample()?;
         let mhz = match (freq.as_mut(), msr.as_ref()) {
             (Some(f), Some(m)) => f.sample(m).ok(),
@@ -178,6 +193,7 @@ pub fn run(cfg: &Config) -> io::Result<Report> {
         power_limited,
         thermally_limited,
         aborted_hot,
+        interrupted,
         samples,
     })
 }

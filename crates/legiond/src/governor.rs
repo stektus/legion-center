@@ -28,21 +28,39 @@ pub struct FanGovernor {
     current: Option<u64>,
     /// Smoothed hottest temperature the curve follows.
     smoothed: Option<f64>,
+    /// Whether this process ever tried to write a speed, even one that failed
+    /// half way: then the fans must be handed back on the way out.
+    touched: bool,
     fan_max: u64,
     dry_run: bool,
 }
 
-/// Hottest reading worth cooling for. `None` means the CPU could not be read,
-/// which the curve treats as "run at maximum".
-fn hottest() -> (Option<f64>, Option<f64>, Option<f64>) {
+/// Hottest reading worth cooling for, and the parts it came from. `None`
+/// means a component that matters could not be read — the CPU, or a GPU that
+/// is awake — which the curve treats as "run at maximum".
+fn hottest() -> (Option<f64>, Option<f64>, gpu::Temperature) {
     let cpu = thermal::package_temp_c();
-    let gpu = if gpu::is_awake() {
-        gpu::status().and_then(|s| s.temp_c)
-    } else {
-        None
+    let gpu = gpu::temperature();
+    let hot = match (cpu, gpu) {
+        (None, _) | (_, gpu::Temperature::Unknown) => None,
+        (Some(c), gpu::Temperature::Celsius(g)) => Some(c.max(g)),
+        (Some(c), gpu::Temperature::Idle) => Some(c),
     };
-    let hot = cpu.map(|c| gpu.map_or(c, |g| c.max(g)));
     (hot, cpu, gpu)
+}
+
+/// The next smoothed temperature. At or above the emergency threshold it
+/// jumps to the reading: otherwise, the moment the instantaneous value dipped
+/// a degree under the threshold, the curve would go back to a smoothed value
+/// still lagging far below it, and the fans would hunt between maximum and
+/// middle speed while the machine sits at its hottest.
+fn smooth(prev: Option<f64>, hot: Option<f64>) -> Option<f64> {
+    match (prev, hot) {
+        (_, Some(h)) if h >= fancurve::EMERGENCY_C => Some(h),
+        (Some(s), Some(h)) => Some(s + SMOOTHING * (h - s)),
+        (None, Some(h)) => Some(h),
+        (s, None) => s,
+    }
 }
 
 impl FanGovernor {
@@ -79,6 +97,7 @@ impl FanGovernor {
             mode,
             current: None,
             smoothed: None,
+            touched: false,
             fan_max,
             dry_run,
         }
@@ -95,6 +114,7 @@ impl FanGovernor {
     }
 
     fn write(&mut self, rpm: u64, why: &str) {
+        self.touched = true;
         if self.dry_run {
             println!("fans: would set {rpm} rpm ({why})");
             self.current = Some(rpm);
@@ -134,12 +154,7 @@ impl FanGovernor {
 
     fn tick_curve(&mut self, curve: &Curve) {
         let (hot, cpu, gpu) = hottest();
-        if let Some(h) = hot {
-            self.smoothed = Some(match self.smoothed {
-                Some(s) => s + SMOOTHING * (h - s),
-                None => h,
-            });
-        }
+        self.smoothed = smooth(self.smoothed, hot);
         let emergency = hot.is_none_or_emergency();
         // The curve follows the smoothed value; danger is judged on the raw one.
         let basis = if emergency { hot } else { self.smoothed };
@@ -149,16 +164,21 @@ impl FanGovernor {
         let first = self.current.is_none();
         let big_enough = prev.abs_diff(snapped) >= MIN_STEP_RPM;
         if first || big_enough || emergency && snapped != prev || self.drifted() {
+            use gpu::Temperature as G;
             let why = match (hot, cpu, gpu) {
-                (None, _, _) => "CPU temperature unreadable, running at maximum".to_string(),
+                (None, None, _) => "CPU temperature unreadable, running at maximum".to_string(),
+                (None, _, _) => {
+                    "GPU is awake but its temperature cannot be read, running at maximum"
+                        .to_string()
+                }
                 (Some(h), _, _) if h >= fancurve::EMERGENCY_C => {
                     format!("EMERGENCY {h:.0} C, running at maximum")
                 }
-                (Some(_), Some(c), Some(g)) => format!(
+                (Some(_), Some(c), G::Celsius(g)) => format!(
                     "{:.0} C smoothed — cpu {c:.0}, gpu {g:.0}",
                     self.smoothed.unwrap_or(c)
                 ),
-                (Some(_), Some(c), None) => {
+                (Some(_), Some(c), _) => {
                     format!("{:.0} C smoothed — cpu {c:.0}", self.smoothed.unwrap_or(c))
                 }
                 (Some(h), None, _) => format!("{h:.0} C"),
@@ -169,7 +189,7 @@ impl FanGovernor {
 
     /// Gives the fans back to the firmware. Called on every way out.
     pub fn release(&mut self) {
-        if self.current.is_none() {
+        if !self.touched {
             return;
         }
         if self.dry_run {
@@ -181,6 +201,7 @@ impl FanGovernor {
             Err(e) => eprintln!("fans: could not return to auto: {e}"),
         }
         self.current = None;
+        self.touched = false;
     }
 }
 
@@ -200,4 +221,27 @@ fn describe(c: &Curve) -> String {
         .map(|(t, r)| format!("{t:.0}:{r}"))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emergency_holds_maximum_while_cooling_down() {
+        let curve = Curve::parse("50:1700 60:2400 70:3200 80:4300 85:5300").unwrap();
+        // A load step: the smoothed value lags far behind the reading.
+        let mut s = smooth(Some(70.0), Some(91.0));
+        assert_eq!(s, Some(91.0), "an emergency reading is taken as is");
+        // A degree under the threshold the fans must not drop to mid speed.
+        s = smooth(s, Some(89.0));
+        assert_eq!(fancurve::decide(&curve, s, 5300, 5300), 5300);
+    }
+
+    #[test]
+    fn ordinary_readings_are_smoothed() {
+        let s = smooth(Some(60.0), Some(80.0)).unwrap();
+        assert!((s - 64.0).abs() < 1e-9);
+        assert_eq!(smooth(Some(60.0), None), Some(60.0));
+    }
 }

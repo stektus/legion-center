@@ -3,11 +3,13 @@
 //! Every range comes from the machine. The sliders cannot leave what the
 //! firmware declares, burst cannot drop below sustained, and the fan curve's
 //! last point is pinned to full speed — the same rules `legionc` enforces when
-//! it installs the result, so the window never offers what will be refused.
+//! it installs the result. Where the machine declares no power bounds, or has
+//! no fans to control, the page offers nothing to change there.
 //!
-//! Edits are made on the text of the installed file, so its comments survive.
+//! Only the lines that were changed are written, onto the installed file as
+//! it is at that moment, so comments and everything else survive.
 
-use crate::{style, Message};
+use crate::{style, Message, Outcome};
 use iced::widget::{button, column, container, row, slider, space, text};
 use iced::{Alignment, Color, Element, Length};
 use legion_config::{edit, Config, FanMode};
@@ -38,43 +40,84 @@ pub struct Bounds {
     pub pl1: (f64, f64),
     pub pl2: (f64, f64),
     pub fan: (f64, f64),
+    /// The firmware declared all four power bounds. Without them the window
+    /// does not offer power limits at all: it has no range it could trust.
+    pub power_known: bool,
+    /// There are fans to control, and their declared ranges overlap.
+    pub fans_known: bool,
 }
 
 impl Bounds {
     pub fn read() -> Self {
         let b = PowerBounds::read(&FirmwareAttributes::read());
-        let w = |x: &Option<legion_hal::bounds::Bound>, d: f64| x.as_ref().map_or(d, |b| b.watts);
         let fans = legion_hal::fans::fans();
-        let fan_min = fans.iter().filter_map(|f| f.min).max().unwrap_or(1700) as f64;
-        let fan_max = fans.iter().filter_map(|f| f.max).min().unwrap_or(5300) as f64;
+        let fan_min = fans.iter().filter_map(|f| f.min).max();
+        let fan_max = fans.iter().filter_map(|f| f.max).min();
+        let fan = match (fan_min, fan_max) {
+            (Some(lo), Some(hi)) if lo < hi => Some((lo as f64, hi as f64)),
+            _ => None,
+        };
+        let power = match (&b.pl1_min, &b.pl1_max, &b.pl2_min, &b.pl2_max) {
+            (Some(a), Some(b1), Some(c), Some(d)) if a.watts <= b1.watts && c.watts <= d.watts => {
+                Some(((a.watts, b1.watts), (c.watts, d.watts)))
+            }
+            _ => None,
+        };
+        // Placeholders are never shown or written when the flag is false;
+        // they only keep the arithmetic below well defined.
+        let ((pl1, pl2), power_known) = match power {
+            Some(p) => (p, true),
+            None => (((1.0, 2.0), (1.0, 2.0)), false),
+        };
+        let (fan, fans_known) = match fan {
+            Some(f) => (f, true),
+            None => ((0.0, 100.0), false),
+        };
         Self {
-            pl1: (w(&b.pl1_min, 30.0), w(&b.pl1_max, 55.0)),
-            pl2: (w(&b.pl2_min, 30.0), w(&b.pl2_max, 55.0)),
-            fan: (fan_min, fan_max),
+            pl1,
+            pl2,
+            fan,
+            power_known,
+            fans_known,
         }
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct Draft {
-    /// The installed file's text; edits are applied onto it.
+    /// The installed file's text when the page was loaded.
     pub base: String,
     /// (sustained, burst) per entry of [`MODES`].
     pub limits: [(f64, f64); 3],
+    /// Which modes have a line in the file. A mode without one is left to the
+    /// firmware, and stays so unless its sliders are moved.
+    pub present: [bool; 3],
     pub fan: FanChoice,
     /// rpm per entry of [`CURVE_TEMPS`].
     pub curve: [f64; 5],
+    /// What the person changed. Only these lines are written, so Apply never
+    /// rewrites a line nobody touched — a hand-written curve, a mode left to
+    /// the firmware, a custom value for `max-power`.
+    pub touched: [bool; 3],
+    pub fan_touched: bool,
+    pub curve_touched: bool,
     pub dirty: bool,
 }
 
 impl Draft {
     pub fn load(bounds: &Bounds) -> Self {
         let base = std::fs::read_to_string(crate::data::config_path()).unwrap_or_default();
-        let cfg = Config::parse(&base);
+        Self::from_text(&base, bounds)
+    }
+
+    pub fn from_text(base: &str, bounds: &Bounds) -> Self {
+        let cfg = Config::parse(base);
         let mut limits = [(bounds.pl1.0, bounds.pl2.0); 3];
+        let mut present = [false; 3];
         for (i, (mode, _, _)) in MODES.iter().enumerate() {
             if let Some(l) = cfg.for_mode(mode) {
                 limits[i] = (l.pl1_w, l.pl2_w);
+                present[i] = true;
             }
         }
         let (fan, curve) = match &cfg.fan {
@@ -86,29 +129,48 @@ impl Draft {
             ),
         };
         let mut d = Self {
-            base,
+            base: base.to_string(),
             limits,
+            present,
             fan,
             curve,
+            touched: [false; 3],
+            fan_touched: false,
+            curve_touched: false,
             dirty: false,
         };
         d.curve[4] = bounds.fan.1;
         d
     }
 
-    pub fn set_pl1(&mut self, i: usize, v: f64) {
-        self.limits[i].0 = v.round();
-        if self.limits[i].1 < self.limits[i].0 {
-            self.limits[i].1 = self.limits[i].0;
+    /// Moves the sustained limit; the burst limit follows it up when needed,
+    /// within its own range.
+    pub fn set_pl1(&mut self, i: usize, v: f64, b: &Bounds) {
+        let v = v.round().clamp(b.pl1.0, b.pl1.1);
+        let (pl1, pl2) = &mut self.limits[i];
+        *pl1 = v;
+        if *pl2 < *pl1 {
+            *pl2 = pl1.min(b.pl2.1);
+            *pl1 = pl1.min(*pl2);
         }
-        self.dirty = true;
+        self.mark(i);
     }
 
-    pub fn set_pl2(&mut self, i: usize, v: f64) {
-        self.limits[i].1 = v.round();
-        if self.limits[i].0 > self.limits[i].1 {
-            self.limits[i].0 = self.limits[i].1;
+    /// Moves the burst limit; the sustained limit follows it down when needed,
+    /// never below its own floor.
+    pub fn set_pl2(&mut self, i: usize, v: f64, b: &Bounds) {
+        let v = v.round().clamp(b.pl2.0, b.pl2.1);
+        let (pl1, pl2) = &mut self.limits[i];
+        *pl2 = v;
+        if *pl1 > *pl2 {
+            *pl1 = pl2.max(b.pl1.0);
+            *pl2 = pl2.max(*pl1);
         }
+        self.mark(i);
+    }
+
+    fn mark(&mut self, i: usize) {
+        self.touched[i] = true;
         self.dirty = true;
     }
 
@@ -128,11 +190,13 @@ impl Draft {
             self.curve[j] = self.curve[j].min(v);
         }
         self.curve[4] = bounds.fan.1;
+        self.curve_touched = true;
         self.dirty = true;
     }
 
     pub fn set_fan(&mut self, f: FanChoice) {
         self.fan = f;
+        self.fan_touched = true;
         self.dirty = true;
     }
 
@@ -145,36 +209,54 @@ impl Draft {
         self.render_onto(now.as_deref().unwrap_or(&self.base))
     }
 
-    /// The configuration text with this draft's lines set on `base`; every
-    /// other line is kept as it is.
+    /// `base` with the lines this draft changed; every other line is kept as
+    /// it is.
     pub fn render_onto(&self, base: &str) -> String {
         let mut t = base.to_string();
         for (i, (mode, _, _)) in MODES.iter().enumerate() {
-            let (a, b) = self.limits[i];
-            t = edit::set(&t, mode, &format!("{a:.0} {b:.0}"));
+            if self.touched[i] {
+                let (a, b) = self.limits[i];
+                t = edit::set(&t, mode, &format!("{a:.0} {b:.0}"));
+            }
         }
-        let (a, b) = self.limits[2];
-        for mirror in ["max-power", "custom"] {
-            t = edit::set(&t, mirror, &format!("{a:.0} {b:.0}"));
+        // The modes Fn+Q cannot reach follow Performance when it is changed.
+        if self.touched[2] {
+            let (a, b) = self.limits[2];
+            for mirror in ["max-power", "custom"] {
+                t = edit::set(&t, mirror, &format!("{a:.0} {b:.0}"));
+            }
         }
-        let curve = CURVE_TEMPS
-            .iter()
-            .zip(self.curve.iter())
-            .map(|(t, r)| format!("{t:.0}:{r:.0}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        t = edit::set(&t, "curve", &curve);
-        let word = match self.fan {
-            FanChoice::Auto => "auto",
-            FanChoice::Max => "max",
-            FanChoice::Curve => "curve",
-        };
-        edit::set(&t, "fan", word)
+        if self.fan_touched {
+            let word = match self.fan {
+                FanChoice::Auto => "auto",
+                FanChoice::Max => "max",
+                FanChoice::Curve => "curve",
+            };
+            t = edit::set(&t, "fan", word);
+        }
+        // The curve is written when its points were moved, or when the curve
+        // was chosen and the file has no usable one; a hand-written curve that
+        // nobody touched stays exactly as written.
+        let file_has_curve = matches!(
+            Config::parse(&edit::set(&t, "fan", "curve")).fan,
+            FanMode::Curve(_)
+        );
+        if self.curve_touched || (self.fan == FanChoice::Curve && !file_has_curve) {
+            let curve = CURVE_TEMPS
+                .iter()
+                .zip(self.curve.iter())
+                .map(|(t, r)| format!("{t:.0}:{r:.0}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            t = edit::set(&t, "curve", &curve);
+        }
+        t
     }
 }
 
 fn snap(v: f64, b: &Bounds) -> f64 {
-    ((v / 100.0).round() * 100.0).clamp(b.fan.0, b.fan.1)
+    let (lo, hi) = b.fan;
+    ((v / 100.0).round() * 100.0).max(lo).min(hi)
 }
 
 /// A gentle starting curve that still reaches full speed by 85 C.
@@ -236,10 +318,17 @@ fn mode_card<'a>(i: usize, d: &'a Draft, b: &'a Bounds) -> Element<'a, Message> 
             ]
             .spacing(10)
             .align_y(Alignment::Center),
+            if d.present[i] || d.touched[i] {
+                text("")
+            } else {
+                text("Not set: the firmware's own values apply. Move a slider to set it.")
+            }
+            .size(11)
+            .color(style::FAINT),
             watts_slider("Sustained (PL1)", b.pl1, pl1, move |v| Message::Pl1(i, v)),
             watts_slider("Burst (PL2)", b.pl2, pl2, move |v| Message::Pl2(i, v)),
         ]
-        .spacing(14),
+        .spacing(12),
     )
     .padding(18)
     .width(Length::Fill)
@@ -284,6 +373,12 @@ fn curve_chart<'a>(d: &'a Draft, b: &'a Bounds) -> Element<'a, Message> {
 }
 
 fn fan_card<'a>(d: &'a Draft, b: &'a Bounds) -> Element<'a, Message> {
+    if !b.fans_known {
+        return notice(
+            "FANS",
+            "No fans this program can control were found on this machine.",
+        );
+    }
     let mut choices = row![].spacing(8);
     for (c, label) in [
         (FanChoice::Auto, "Auto"),
@@ -342,13 +437,42 @@ fn fan_card<'a>(d: &'a Draft, b: &'a Bounds) -> Element<'a, Message> {
         .into()
 }
 
+/// A card that explains why there is nothing to change.
+fn notice<'a>(title: &'a str, said: &'a str) -> Element<'a, Message> {
+    container(
+        column![
+            text(title)
+                .size(11)
+                .font(style::semibold())
+                .color(style::MUTED),
+            text(said).size(13).color(style::MUTED),
+        ]
+        .spacing(10),
+    )
+    .padding(18)
+    .width(Length::Fill)
+    .style(style::card)
+    .into()
+}
+
 pub fn view<'a>(
     d: &'a Draft,
     b: &'a Bounds,
-    status: &'a Option<(bool, String)>,
+    status: &'a Option<Outcome>,
     applying: bool,
+    busy: bool,
 ) -> Element<'a, Message> {
-    let modes = row![mode_card(0, d, b), mode_card(1, d, b), mode_card(2, d, b)].spacing(14);
+    let modes: Element<'a, Message> = if b.power_known {
+        row![mode_card(0, d, b), mode_card(1, d, b), mode_card(2, d, b)]
+            .spacing(14)
+            .into()
+    } else {
+        notice(
+            "POWER LIMITS",
+            "This machine's firmware does not declare the range its power limits may take, \
+             so they are not offered here. `legionc bounds` shows what it does declare.",
+        )
+    };
 
     let apply = button(
         text(if applying { "Applying…" } else { "Apply" })
@@ -357,7 +481,7 @@ pub fn view<'a>(
     )
     .padding([10, 28])
     .style(style::primary);
-    let apply = if d.dirty && !applying {
+    let apply = if d.dirty && !busy {
         apply.on_press(Message::Apply)
     } else {
         apply
@@ -365,15 +489,17 @@ pub fn view<'a>(
     let revert = button(text("Revert").size(14).font(style::semibold()))
         .padding([10, 22])
         .style(style::chip(false));
-    let revert = if d.dirty && !applying {
+    let revert = if d.dirty && !busy {
         revert.on_press(Message::Revert)
     } else {
         revert
     };
 
     let status_line: Element<'a, Message> = match status {
-        Some((true, s)) => text(s.clone()).size(13).color(style::GOOD).into(),
-        Some((false, s)) => text(s.clone()).size(13).color(style::WARN).into(),
+        Some(Outcome::Done(s)) => text(s.clone()).size(13).color(style::GOOD).into(),
+        Some(Outcome::Saved(s) | Outcome::Failed(s)) => {
+            text(s.clone()).size(13).color(style::WARN).into()
+        }
         None => text(
             "Ranges come from this machine's firmware. Higher limits mean more heat and fan noise — \
              try a value with `legionc test` first.",
@@ -403,34 +529,67 @@ mod tests {
             pl1: (50.0, 135.0),
             pl2: (60.0, 195.0),
             fan: (1700.0, 5300.0),
+            power_known: true,
+            fans_known: true,
         }
     }
 
     fn draft(text: &str) -> Draft {
-        let b = bounds();
-        let cfg = Config::parse(text);
-        let mut d = Draft {
-            base: text.to_string(),
-            limits: [(50.0, 60.0); 3],
-            fan: FanChoice::Auto,
-            curve: default_curve(&b),
-            dirty: false,
-        };
-        for (i, (mode, _, _)) in MODES.iter().enumerate() {
-            if let Some(l) = cfg.for_mode(mode) {
-                d.limits[i] = (l.pl1_w, l.pl2_w);
-            }
-        }
-        d
+        Draft::from_text(text, &bounds())
     }
 
     #[test]
     fn burst_never_drops_below_sustained() {
+        let b = bounds();
         let mut d = draft("performance = 90 100\n");
-        d.set_pl1(2, 120.0);
+        d.set_pl1(2, 120.0, &b);
         assert_eq!(d.limits[2], (120.0, 120.0));
-        d.set_pl2(2, 80.0);
+        d.set_pl2(2, 80.0, &b);
         assert_eq!(d.limits[2], (80.0, 80.0));
+        // Burst pulled to its floor must not drag sustained under its own.
+        let tight = Bounds {
+            pl1: (70.0, 135.0),
+            ..bounds()
+        };
+        d.set_pl2(2, 60.0, &tight);
+        assert_eq!(d.limits[2], (70.0, 70.0));
+    }
+
+    #[test]
+    fn apply_writes_only_what_was_changed() {
+        let b = bounds();
+        let text = "balanced = 70 100\nperformance = 90 100\nmax-power = 80 90\n\
+                    fan = auto\ncurve = 40:1700 60:3000 85:5300\n";
+        let mut d = draft(text);
+        assert_eq!(d.present, [false, true, true]);
+        d.set_pl1(1, 75.0, &b);
+        let out = d.render_onto(text);
+        let cfg = Config::parse(&out);
+        assert_eq!(cfg.for_mode("balanced").map(|l| l.pl1_w), Some(75.0));
+        assert!(
+            cfg.for_mode("low-power").is_none(),
+            "a mode left to firmware stays so"
+        );
+        assert_eq!(cfg.for_mode("max-power").map(|l| l.pl1_w), Some(80.0));
+        assert!(cfg.for_mode("custom").is_none());
+        assert!(out.contains("curve = 40:1700 60:3000 85:5300"), "{out}");
+    }
+
+    #[test]
+    fn choosing_curve_keeps_a_hand_written_one() {
+        let text = "fan = auto\ncurve = 40:1700 60:3000 85:5300\n";
+        let mut d = draft(text);
+        d.set_fan(FanChoice::Curve);
+        let out = d.render_onto(text);
+        assert!(out.contains("curve = 40:1700 60:3000 85:5300"), "{out}");
+        assert!(matches!(Config::parse(&out).fan, FanMode::Curve(_)));
+        // With no curve in the file, the one on screen is written.
+        let mut d = draft("fan = auto\n");
+        d.set_fan(FanChoice::Curve);
+        assert!(matches!(
+            Config::parse(&d.render_onto("fan = auto\n")).fan,
+            FanMode::Curve(_)
+        ));
     }
 
     #[test]
@@ -453,7 +612,7 @@ mod tests {
     #[test]
     fn applying_keeps_what_changed_since_opening() {
         let mut d = draft("performance = 90 100\nfan = auto\n");
-        d.set_pl1(2, 80.0);
+        d.set_pl1(2, 80.0, &bounds());
         // Meanwhile the charging policy was saved from the Battery card.
         let now = "performance = 90 100\nfan = auto\ncharge      = long-life\n";
         let cfg = Config::parse(&d.render_onto(now));
@@ -464,7 +623,7 @@ mod tests {
     #[test]
     fn rendered_text_parses_and_keeps_comments() {
         let mut d = draft("# keep me\nperformance = 90 100\n");
-        d.set_pl2(2, 110.0);
+        d.set_pl2(2, 110.0, &bounds());
         d.set_fan(FanChoice::Curve);
         let out = d.render_onto(&d.base);
         assert!(out.contains("# keep me"));

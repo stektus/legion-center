@@ -10,8 +10,35 @@
 //! custom profile, which itself costs the GPU 20 W (measured 20.11.2026).
 
 use crate::sysfs::{entries, opt_str};
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+/// A wedged GPU can make `nvidia-smi` hang. Whoever asks — the daemon's fan
+/// loop above all — must not hang with it.
+const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Runs a command, giving up (and killing it) after `timeout`.
+fn output_within(cmd: &mut Command, timeout: Duration) -> Option<Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
 
 const PCI: &str = "/sys/bus/pci/devices";
 const NVIDIA_VENDOR: &str = "0x10de";
@@ -73,17 +100,17 @@ pub fn status() -> Option<GpuStatus> {
     if !is_awake() {
         return None;
     }
-    let out = Command::new("nvidia-smi")
-        .args([
+    let out = output_within(
+        Command::new("nvidia-smi").args([
             "--query-gpu=name,pstate,power.draw,enforced.power.limit,power.max_limit,\
              temperature.gpu,clocks.gr,utilization.gpu,\
              clocks_event_reasons.sw_power_cap,clocks_event_reasons.hw_slowdown,\
              clocks_event_reasons.sw_thermal_slowdown,clocks_event_reasons.hw_thermal_slowdown,\
              clocks_event_reasons.hw_power_brake_slowdown",
             "--format=csv,noheader,nounits",
-        ])
-        .output()
-        .ok()?;
+        ]),
+        NVIDIA_SMI_TIMEOUT,
+    )?;
     if !out.status.success() {
         return None;
     }
@@ -115,4 +142,40 @@ pub fn status() -> Option<GpuStatus> {
         util_pct: num(f[7]),
         reasons,
     })
+}
+
+/// The GPU's temperature as far as cooling is concerned.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Temperature {
+    /// No discrete GPU, or it is asleep: cool by definition.
+    Idle,
+    Celsius(f64),
+    /// Awake, but nothing would say how hot. Cooling must assume the worst.
+    Unknown,
+}
+
+/// A driver that does publish hwmon (nouveau) is read directly.
+fn hwmon_temp_c(dev: &Path) -> Option<f64> {
+    entries(dev.join("hwmon"))
+        .into_iter()
+        .find_map(|h| opt_str(h.join("temp1_input")))
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .map(|m| m / 1000.0)
+}
+
+/// Reads the GPU temperature without waking it.
+pub fn temperature() -> Temperature {
+    let Some(dev) = nvidia_device() else {
+        return Temperature::Idle;
+    };
+    if opt_str(dev.join("power/runtime_status")).as_deref() != Some("active") {
+        return Temperature::Idle;
+    }
+    if let Some(t) = hwmon_temp_c(&dev) {
+        return Temperature::Celsius(t);
+    }
+    match status().and_then(|s| s.temp_c) {
+        Some(t) => Temperature::Celsius(t),
+        None => Temperature::Unknown,
+    }
 }

@@ -48,11 +48,17 @@ fn argb(rgba: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+/// This user's process with that name. Another user's window is not ours to
+/// close, and must not make the click do nothing.
 fn pid_of(comm: &str) -> Option<i32> {
+    use std::os::unix::fs::MetadataExt;
     let me = std::process::id() as i32;
+    // Safety: getuid cannot fail.
+    let uid = unsafe { libc::getuid() };
     std::fs::read_dir("/proc")
         .ok()?
         .flatten()
+        .filter(|e| e.metadata().is_ok_and(|m| m.uid() == uid))
         .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
         .filter(|&pid| pid != me)
         .find(|pid| {
@@ -60,6 +66,26 @@ fn pid_of(comm: &str) -> Option<i32> {
                 .map(|c| c.trim() == comm)
                 .unwrap_or(false)
         })
+}
+
+/// Holds a lock for as long as this tray runs, so a second one started at
+/// the same moment (autostart and a click, say) exits instead of both seeing
+/// each other and both exiting. The lock goes with the process.
+fn single_instance() -> bool {
+    use std::os::fd::IntoRawFd;
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into());
+    let path = std::path::Path::new(&dir).join("legion-tray.lock");
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+    else {
+        return true;
+    };
+    let fd = file.into_raw_fd();
+    // Safety: a valid descriptor, deliberately kept open until exit.
+    unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) == 0 }
 }
 
 /// Starts a program and reaps it in the background when it ends.
@@ -230,12 +256,14 @@ impl ksni::Tray for LegionTray {
             MenuItem::Separator,
             StandardItem {
                 label: "Tune limits and fans…".into(),
-                activate: Box::new(|_: &mut Self| {
-                    if pid_of(WINDOW).is_some() {
-                        close_window();
-                        std::thread::sleep(Duration::from_millis(300));
-                    }
-                    open_window(&["--tune"]);
+                activate: Box::new(|_: &mut Self| match pid_of(WINDOW) {
+                    // An open window turns to the page itself, keeping any
+                    // edits in progress, rather than being closed and reopened.
+                    // Safety: signalling our own process; at worst it is gone.
+                    Some(pid) => unsafe {
+                        libc::kill(pid, libc::SIGUSR1);
+                    },
+                    None => open_window(&["--tune"]),
                 }),
                 ..Default::default()
             }
@@ -252,8 +280,8 @@ impl ksni::Tray for LegionTray {
 }
 
 fn main() {
-    if let Some(pid) = pid_of("legion-tray") {
-        eprintln!("legion-tray is already running (pid {pid})");
+    if !single_instance() {
+        eprintln!("legion-tray is already running");
         return;
     }
     let quit = Arc::new(AtomicBool::new(false));
@@ -261,7 +289,9 @@ fn main() {
         now: Snapshot::read(),
         quit: Arc::clone(&quit),
     };
-    let handle = match tray.spawn() {
+    // At login the tray may start before the panel that hosts it; wait for
+    // the panel instead of giving up.
+    let handle = match tray.assume_sni_available(true).spawn() {
         Ok(h) => h,
         Err(e) => {
             eprintln!("no system tray to sit in: {e}");
