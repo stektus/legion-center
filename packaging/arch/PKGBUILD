@@ -65,7 +65,8 @@ check() {
 package() {
   cd "$_pkgname"
   install -Dm755 target/release/legionc target/release/legiond \
-                 target/release/legion-center -t "$pkgdir/usr/bin/"
+                 target/release/legion-center target/release/legion-tray \
+                 -t "$pkgdir/usr/bin/"
 
   install -Dm644 packaging/legiond.service \
                  "$pkgdir/usr/lib/systemd/system/legiond.service"
@@ -75,6 +76,9 @@ package() {
                  "$pkgdir/usr/share/polkit-1/actions/io.github.stektus.legion-center.policy"
   install -Dm644 packaging/legion-center.desktop \
                  "$pkgdir/usr/share/applications/legion-center.desktop"
+  # Starts in the panel at login; disable it in the desktop's startup settings.
+  install -Dm644 packaging/legion-tray.desktop \
+                 "$pkgdir/etc/xdg/autostart/legion-tray.desktop"
   install -Dm644 packaging/legion-center.svg \
                  "$pkgdir/usr/share/icons/hicolor/scalable/apps/legion-center.svg"
 

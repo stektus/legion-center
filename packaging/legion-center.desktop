@@ -6,6 +6,15 @@ Comment=Performance modes, power limits, fans and battery for Lenovo Legion lapt
 Exec=legion-center
 Icon=legion-center
 Terminal=false
-Categories=Settings;HardwareSettings;System;
+Categories=Settings;HardwareSettings;
 Keywords=legion;lenovo;power;fan;battery;performance;thermal;
 StartupNotify=true
+Actions=tray;tune;
+
+[Desktop Action tray]
+Name=Show in tray
+Exec=legion-tray
+
+[Desktop Action tune]
+Name=Tune limits and fans
+Exec=legion-center --tune

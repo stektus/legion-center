@@ -30,6 +30,8 @@ Working:
 - Battery: rapid, standard or conservation charging, and health.
 - `legion-center` — a desktop window with all of the above on one screen, and
   a Tune page for the limits and the fan curve.
+- `legion-tray` — the current mode in the panel, as a dial lit in the mode's
+  colour; switch modes and open the window from it.
 
 Planned: per-model profiles.
 
@@ -108,7 +110,8 @@ Elsewhere, install by hand:
 ```sh
 cargo build --release
 sudo install -Dm755 target/release/legionc target/release/legiond \
-                    target/release/legion-center -t /usr/bin/
+                    target/release/legion-center target/release/legion-tray -t /usr/bin/
+sudo install -Dm644 packaging/legion-tray.desktop /etc/xdg/autostart/legion-tray.desktop
 sudo install -Dm644 packaging/legiond.service /usr/lib/systemd/system/legiond.service
 sudo install -Dm644 packaging/legion-center.conf /etc/legion-center.conf
 sudo install -Dm644 packaging/legion-center-modules.conf /usr/lib/modules-load.d/legion-center.conf
@@ -171,6 +174,22 @@ sustained power limit, at 71 C, so cooling is not the constraint.
 - Changing the charging policy asks for your password through pkexec.
 - It draws in software. A GPU renderer could wake the discrete NVIDIA GPU
   just to paint a few numbers.
+
+### Tray
+
+`legion-tray` sits in the panel and starts at login. Its icon is a dial whose
+needle points at the current mode, lit in that mode's colour — the same blue,
+white and red as the light on the power button — and the tooltip gives the mode,
+CPU temperature and fan speed.
+
+- A click opens the window, and closes it if it is open. Closing the window
+  does not close the tray.
+- The menu switches mode, exactly like Fn+Q, and opens the Tune page.
+- It reads only what any user can read, and it does not make `legiond` start
+  measuring; that happens only while the window is open.
+
+If you quit it, start it again from the "Show in tray" action of the Legion
+Center menu entry, or turn it off for good in your desktop's startup settings.
 
 ### Tune
 

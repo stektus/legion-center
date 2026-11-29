@@ -1,0 +1,17 @@
+[package]
+name = "legion-tray"
+description = "Tray icon for legion-center: current mode at a glance, switch modes, open the window"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "legion-tray"
+path = "src/main.rs"
+
+[dependencies]
+legion-hal.workspace = true
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
+libc = "0.2"

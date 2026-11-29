@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Legion Center Tray
+Comment=Current performance mode in the panel; switch modes, open Legion Center
+Exec=legion-tray
+Icon=legion-center
+Terminal=false
+NoDisplay=true
+Categories=Settings;HardwareSettings;
+X-GNOME-Autostart-enabled=true

@@ -13,7 +13,8 @@ post_install() {
   2. Start the daemon, which applies limits and follows Fn+Q:
        sudo systemctl enable --now legiond.service
 
-  3. Open "Legion Center" from the menu.
+  3. Open "Legion Center" from the menu. The tray icon starts at your
+     next login; to have it now, run:  legion-tray &
 
   The msr module is loaded at next boot; to use it now:
        sudo modprobe msr

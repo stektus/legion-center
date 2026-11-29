@@ -8,6 +8,7 @@ members = [
     "crates/legion-cli",
     "crates/legiond",
     "crates/legion-gui",
+    "crates/legion-tray",
 ]
 
 [workspace.package]
