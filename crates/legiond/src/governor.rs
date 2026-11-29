@@ -6,8 +6,8 @@
 //! it decides from the hottest component it can see — the CPU package, and
 //! the discrete GPU when that is awake.
 
-use crate::config::FanMode;
-use crate::fancurve::{self, Curve};
+use legion_config::fancurve::{self, Curve};
+use legion_config::FanMode;
 use legion_hal::{fans, gpu, thermal};
 
 /// Below this change a new speed is not worth a write; the curve is
@@ -84,9 +84,14 @@ impl FanGovernor {
         }
     }
 
-    /// Whether the governor needs regular ticks. In auto mode it does nothing.
-    pub fn needs_ticks(&self) -> bool {
-        !matches!(self.mode, FanMode::Auto)
+    /// Short name of the mode actually in force (an unsafe curve has already
+    /// fallen back to auto by the time this is asked).
+    pub fn mode_name(&self) -> &'static str {
+        match self.mode {
+            FanMode::Auto => "auto",
+            FanMode::Max => "max",
+            FanMode::Curve(_) => "curve",
+        }
     }
 
     fn write(&mut self, rpm: u64, why: &str) {

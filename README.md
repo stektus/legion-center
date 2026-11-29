@@ -3,6 +3,8 @@
 Power and thermal control for Lenovo Legion laptops on Linux, built on
 in-tree kernel interfaces only.
 
+![The legion-center window under load](docs/window.png)
+
 On Windows, Lenovo's own software applies a laptop's power limits whenever you
 switch performance modes. On Linux nothing does, so the machine keeps whatever
 the firmware wrote at boot — which on Gen 10 Legions is far below what the
@@ -23,10 +25,10 @@ Working:
 - `legiond` — applies per-mode limits and follows the Fn+Q mode switch.
 - Fans: auto, maximum, or a temperature curve held by `legiond`.
 - GPU telemetry, without waking a sleeping GPU.
+- Battery: rapid, standard or conservation charging, and health.
+- `legion-center` — a desktop window with all of the above on one screen.
 
-Planned: battery thresholds and a desktop UI in the
-spirit of Lenovo's own — clear, and showing the measured value next to every
-configured one.
+Planned: fan curve and limit editing from the window, and more models.
 
 ## Why not an out-of-tree kernel module
 
@@ -82,9 +84,12 @@ daemon says so in the journal instead of quietly writing something else.
 
 ```sh
 cargo build --release
-sudo install -Dm755 target/release/legionc target/release/legiond -t /usr/bin/
+sudo install -Dm755 target/release/legionc target/release/legiond \
+                    target/release/legion-center -t /usr/bin/
 sudo install -Dm644 packaging/legion-center.conf /etc/legion-center.conf
 sudo install -Dm644 packaging/legiond.service /etc/systemd/system/legiond.service
+sudo install -Dm644 packaging/legion-center-modules.conf /etc/modules-load.d/legion-center.conf
+sudo install -Dm644 packaging/legion-center.desktop /usr/share/applications/legion-center.desktop
 sudoedit /etc/legion-center.conf      # your own values, see below
 sudo systemctl daemon-reload
 sudo systemctl enable --now legiond.service
@@ -114,7 +119,44 @@ case AVX2 load on all 32 threads:
 | 110 / 150 | — | — | 97 C in 4 s | thermal, aborted |
 | 135 / 195 | — | — | 97 C in 4 s | thermal, aborted |
 
-Real workloads draw less than this load, so they run cooler than the table.
+This load is steady. Bursty real work — builds, indexing, package updates —
+keeps re-entering the burst limit, and on the reference machine at 90/120 W the
+package swings between about 70 and 94 C under such a mix, with the firmware
+fans at 3800 rpm. That is normal for an HX part and the thermal trip is never
+touched, but it is hotter than the 30 W firmware default. If that matters,
+lower the burst limit or let `legiond` run a fan curve.
+
+## The window
+
+`legion-center` shows the mode, what the CPU and GPU are doing, what is
+holding the CPU back, and the fans and battery — with every configured value
+next to the measured one. In the screenshot the CPU draws 90 W against a 90 W
+sustained limit, and the window says so in plain words: held back by the
+sustained power limit, at 71 C, so cooling is not the constraint.
+
+- It runs as your user. Choosing a mode goes through power-profiles-daemon,
+  which needs no password, and `legiond` then applies that mode's limits — the
+  same path as Fn+Q.
+- Package power, clock and the limiting reason need root to measure, so
+  `legiond` writes them to `/run/legion-center/state` — only while the window
+  is open. Without the daemon the window says that, instead of showing stale
+  numbers.
+- Changing the charging policy asks for your password through pkexec.
+- It draws in software. A GPU renderer could wake the discrete NVIDIA GPU
+  just to paint a few numbers.
+
+## Battery
+
+```sh
+legionc battery                              # charge, health, cycles, policy
+sudo legionc battery charge long-life        # or fast, standard
+sudo legionc battery usb off                 # USB power while off or asleep
+```
+
+Charging goes through the standard `charge_types` attribute: `Fast` (rapid
+charge), `Standard`, `Long_Life` (conservation, which stops well short of full
+to slow wear; the exact cap is the firmware's and is not exposed). `legiond`
+can set one at start with `charge = long-life` in the config.
 
 ## Fans
 

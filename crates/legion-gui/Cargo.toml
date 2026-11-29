@@ -1,0 +1,19 @@
+[package]
+name = "legion-gui"
+description = "Desktop window for legion-center"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "legion-center"
+path = "src/main.rs"
+
+[dependencies]
+legion-hal.workspace = true
+legion-config.workspace = true
+# Software rendering only: a GPU renderer could wake the discrete NVIDIA GPU
+# just to draw a few numbers, which is exactly what this project avoids.
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "x11", "wayland", "smol"] }

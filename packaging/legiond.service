@@ -11,6 +11,9 @@ ExecStart=/usr/bin/legiond --config /etc/legion-center.conf
 # on SIGTERM itself; this covers the case where it crashed or was killed.
 ExecStopPost=/usr/bin/legionc fan auto
 Restart=on-failure
+# Measurements for the desktop window, readable by every user.
+RuntimeDirectory=legion-center
+RuntimeDirectoryMode=0755
 RestartSec=5
 # It only writes power limits; nothing else needs to be reachable.
 ProtectHome=yes

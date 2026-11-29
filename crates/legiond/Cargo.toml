@@ -13,5 +13,6 @@ path = "src/main.rs"
 
 [dependencies]
 legion-hal.workspace = true
+legion-config.workspace = true
 legion-apply.workspace = true
 libc = "0.2"

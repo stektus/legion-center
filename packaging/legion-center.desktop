@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Legion Center
+GenericName=Power and Thermal Control
+Comment=Performance modes, power limits, fans and battery for Lenovo Legion laptops
+Exec=legion-center
+Icon=preferences-system-power
+Terminal=false
+Categories=Settings;HardwareSettings;System;
+Keywords=legion;lenovo;power;fan;battery;performance;thermal;
+StartupNotify=true

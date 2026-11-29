@@ -8,16 +8,16 @@
 //! This daemon closes that gap: it applies the limits for the current mode and
 //! waits on the profile file, so the hotkey takes effect at once.
 
-mod config;
-mod fancurve;
 mod governor;
+mod state;
 mod watch;
 
-use config::{Config, ModeLimits};
 use governor::FanGovernor;
 use legion_apply::{Applier, Request};
+use legion_config::{Config, ModeLimits};
 use legion_hal::bounds::PowerBounds;
 use legion_hal::firmware::FirmwareAttributes;
+use state::{Info, Publisher};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use watch::ProfileWatcher;
@@ -43,7 +43,7 @@ fn install_signal_handlers() {
 /// While a fan curve runs, the loop wakes this often to look at temperature.
 const FAN_TICK_MS: i32 = 2_000;
 
-const DEFAULT_CONFIG: &str = "/etc/legion-center.conf";
+const DEFAULT_CONFIG: &str = legion_config::DEFAULT_PATH;
 /// Firmware can quietly put its own values back, so limits are re-asserted
 /// even when no mode change arrives.
 const REASSERT_EVERY_MS: i32 = 60_000;
@@ -185,12 +185,12 @@ fn main() -> ExitCode {
 
     install_signal_handlers();
     let mut fans = FanGovernor::new(cfg.fan.clone(), opts.dry_run);
-    let wait_ms = if fans.needs_ticks() {
-        FAN_TICK_MS
-    } else {
-        REASSERT_EVERY_MS
-    };
+    // One short tick for everything: a fan curve needs it, and so does the
+    // window when it is open. An idle 2 s poll timeout costs nothing.
+    let wait_ms = FAN_TICK_MS;
     let mut since_reassert_ms = 0;
+    let _ = std::fs::create_dir_all(state::STATE_DIR);
+    let mut publisher = Publisher::new();
     fans.tick();
 
     loop {
@@ -223,23 +223,6 @@ fn main() -> ExitCode {
             // Timed out (or interrupted by a signal).
             Ok(None) => {
                 since_reassert_ms += wait_ms;
-                if since_reassert_ms < REASSERT_EVERY_MS {
-                    fans.tick();
-                    continue;
-                }
-                since_reassert_ms = 0;
-                // Re-assert in case firmware reset the values behind us.
-                if let Some(l) = cfg.for_mode(&current) {
-                    let now = applier.read();
-                    // Written with matches! rather than is_none_or to keep the
-                    // stated minimum Rust version reachable for distro packaging.
-                    let drifted = !matches!(now.pl1_w, Some(v) if (v - l.pl1_w).abs() < 1.0)
-                        || !matches!(now.pl2_w, Some(v) if (v - l.pl2_w).abs() < 1.0);
-                    if drifted {
-                        println!("{current}: limits drifted to {now}, re-applying");
-                        apply(&applier, &bounds, &current, l, opts.dry_run);
-                    }
-                }
             }
             Err(e) => {
                 eprintln!("watch failed: {e}");
@@ -247,7 +230,31 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+
+        if since_reassert_ms >= REASSERT_EVERY_MS {
+            since_reassert_ms = 0;
+            // Re-assert in case firmware reset the values behind us.
+            if let Some(l) = cfg.for_mode(&current) {
+                let now = applier.read();
+                // Written with matches! rather than is_none_or to keep the
+                // stated minimum Rust version reachable for distro packaging.
+                let drifted = !matches!(now.pl1_w, Some(v) if (v - l.pl1_w).abs() < 1.0)
+                    || !matches!(now.pl2_w, Some(v) if (v - l.pl2_w).abs() < 1.0);
+                if drifted {
+                    println!("{current}: limits drifted to {now}, re-applying");
+                    apply(&applier, &bounds, &current, l, opts.dry_run);
+                }
+            }
+        }
+
         fans.tick();
+        let limits = applier.read();
+        publisher.tick(&Info {
+            mode: &current,
+            pl1_w: limits.pl1_w,
+            pl2_w: limits.pl2_w,
+            fan: fans.mode_name(),
+        });
     }
 
     println!("stopping");
