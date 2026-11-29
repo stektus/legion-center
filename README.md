@@ -76,3 +76,42 @@ a model profile is built from.
 ## License
 
 GPL-3.0-or-later.
+
+## Making limits stick
+
+Firmware rewrites its own values at boot and across suspend, so they have to be
+applied again each time. `packaging/` has two systemd units and a config file
+for that.
+
+```sh
+sudo install -Dm755 target/release/legionc /usr/bin/legionc
+sudo install -Dm644 packaging/legion-power.conf /etc/legion-power.conf
+sudo install -Dm644 packaging/legion-power.service \
+                    packaging/legion-power-resume.service /etc/systemd/system/
+sudoedit /etc/legion-power.conf          # put your own values in
+sudo systemctl daemon-reload
+sudo systemctl enable --now legion-power.service legion-power-resume.service
+```
+
+Find your values before enabling anything:
+
+```sh
+legionc bounds                                 # what the firmware allows
+sudo legionc test --pl1 90 --pl2 120 -s 120    # try, measure, restore
+```
+
+A setting is right when a long test stays *power* limited with room left below
+the thermal trip. If the verdict mentions temperature, come down.
+
+Measured on the reference machine (Legion Pro 5 16IRX10, i9-14900HX), worst
+case AVX2 load on all 32 threads:
+
+| PL1 / PL2 | sustained | clock | hottest | verdict |
+|---|---|---|---|---|
+| 45 / 30 (firmware default) | 30 W | 1450 MHz | 55 C | power limited, 42 C unused |
+| 70 / 100 | 70 W | 2870 MHz | 86 C | power limited |
+| **90 / 120** | **90 W** | **3100 MHz** | **74 C** | **power limited, 15 C spare** |
+| 110 / 150 | — | — | 97 C in 4 s | thermal, aborted |
+| 135 / 195 | — | — | 97 C in 4 s | thermal, aborted |
+
+Real workloads draw less than this load does, so they run cooler than the table.

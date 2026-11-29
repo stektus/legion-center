@@ -1,0 +1,18 @@
+[Unit]
+Description=Apply Lenovo Legion CPU power limits
+Documentation=https://github.com/stektus/legion-center
+# Firmware writes its own values at boot; nothing in userspace puts the
+# vendor's per-mode limits back, which is what this unit is for.
+After=multi-user.target
+ConditionPathExists=/sys/class/powercap/intel-rapl-mmio:0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/legion-power.conf
+ExecStart=/usr/bin/legionc set --pl1 ${LEGION_PL1} --pl2 ${LEGION_PL2}
+# Limits are a convenience, not a dependency of anything else.
+SuccessExitStatus=0
+
+[Install]
+WantedBy=multi-user.target
