@@ -1,0 +1,22 @@
+[Unit]
+Description=Lenovo Legion power limits, following the hardware mode switch
+Documentation=https://github.com/stektus/legion-center
+After=multi-user.target
+ConditionPathExists=/sys/class/powercap/intel-rapl-mmio:0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/legiond --config /etc/legion-center.conf
+Restart=on-failure
+RestartSec=5
+# It only writes power limits; nothing else needs to be reachable.
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+RestrictAddressFamilies=
+PrivateNetwork=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

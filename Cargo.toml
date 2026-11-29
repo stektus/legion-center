@@ -5,6 +5,7 @@ members = [
     "crates/legion-apply",
     "crates/legion-verify",
     "crates/legion-cli",
+    "crates/legiond",
 ]
 
 [workspace.package]

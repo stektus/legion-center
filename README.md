@@ -10,18 +10,21 @@ hardware is built for. This project is the missing piece.
 
 ## Status
 
-Early. Everything here **reads**; nothing writes yet.
+Early, but useful today.
 
-Working today:
+Working:
 
 - `legionc report` — the full picture: which RAPL zone actually constrains the
   package, what the vendor's own knobs allow, where the thermal trip is, and
   whether firmware locked the MSR limits.
 - `legionc watch` — live package power, average frequency, temperature, fan
   speed, and the reason the silicon itself gives for limiting.
+- `legionc test` — apply a limit, load the CPU, measure, and always restore.
+- `legiond` — applies per-mode limits and follows the Fn+Q mode switch.
 
-Planned: a daemon that applies and re-applies limits across resume and profile
-changes, fan curves, GPU power, battery thresholds, and a desktop UI.
+Planned: fan curves, GPU power, battery thresholds, and a desktop UI in the
+spirit of Lenovo's own — clear, and showing the measured value next to every
+configured one.
 
 ## Why not an out-of-tree kernel module
 
@@ -31,77 +34,72 @@ interfaces through the standard `firmware-attributes` class. Everything this
 project needs is already there. Avoiding a DKMS module means nothing breaks
 when the kernel updates — the usual failure mode of tools in this space.
 
-## Build and run
+## Build and try
 
 ```sh
 cargo build --release
-./target/release/legionc report          # some fields need root
-sudo ./target/release/legionc watch 30   # watts and limit causes need root
+./target/release/legionc report                 # some fields need root
+./target/release/legionc bounds                 # what the firmware allows
+sudo ./target/release/legionc watch 30          # live watts and limit causes
+sudo ./target/release/legionc test --pl1 90 --pl2 120 -s 60
 ```
 
-`watch` needs root for the RAPL energy counter and for `/dev/cpu/*/msr`; load
-the `msr` module first if it is not loaded.
+`test` applies the limits, loads every CPU thread, prints what the machine
+actually did, and then puts the previous values back — even if it fails
+halfway. It is the safe way to find out what your machine can take.
 
-## What it reads, and why each one matters
+Measuring needs root for the RAPL energy counter and for `/dev/cpu/*/msr`;
+load the `msr` module first if it is not loaded.
 
-| Source | What it answers |
-|---|---|
-| `intel-rapl-mmio:N` | the limit that is actually enforced |
-| `intel-rapl:N` | the limit the MSR interface reports, often locked and inactive |
-| `firmware-attributes` | the vendor's declared knobs and their safe bounds |
-| `IA32_CORE_PERF_LIMIT_REASONS` | whether power or heat is holding the CPU back |
-| `MSR_TEMPERATURE_TARGET` | where the thermal trip really is |
-| `MSR_PKG_POWER_LIMIT` bit 63 | whether firmware locked the MSR limits |
-| hwmon `coretemp`, `lenovo_wmi_other` | package temperature and fan speed |
+## Following the mode switch
 
-Reading both RAPL families is the point. A machine can report a 140 W limit on
-the disabled MSR zone while an enabled MMIO zone holds it at 30 W, and only the
-`enabled` flag tells them apart.
+The hotkey that changes the performance mode — **Fn+Q** on a Legion — moves the
+platform profile, but on Linux nothing applies the power limits that belong to
+that mode. `legiond` does: it applies the limits for the current mode, then
+waits on the profile file. The kernel wakes it the instant the mode changes, so
+the new limits take effect immediately, without polling.
 
-## Safety
+It also re-checks every minute and puts the values back if firmware reset them,
+which it does at boot and across suspend.
 
-Writes, once they exist, will be clamped to the range the firmware itself
-declares in `min_value`/`max_value`. The thermal trip point and PROCHOT are
-never touched. Settings copied from a different model are the fastest way to
-cook hardware, so model profiles are keyed on the DMI machine type.
+Limits live in one line per mode:
 
-## Tested on
+```text
+# mode      = PL1 PL2   (watts, sustained then burst)
+low-power   = 50 60
+balanced    = 70 100
+performance = 90 120
+max-power   = 90 120
+```
 
-Legion Pro 5 16IRX10 (83NN), i9-14900HX + RTX 5070 Laptop, BIOS S9CN13WW,
-kernel 7.3, CachyOS.
+A mode with no line is left exactly as firmware set it, so a half-filled file
+is harmless. Values outside what the machine declares are clamped, and the
+daemon says so in the journal instead of quietly writing something else.
 
-Reports from other models are welcome — `legionc report` output is exactly what
-a model profile is built from.
-
-## License
-
-GPL-3.0-or-later.
-
-## Making limits stick
-
-Firmware rewrites its own values at boot and across suspend, so they have to be
-applied again each time. `packaging/` has two systemd units and a config file
-for that.
+### Install
 
 ```sh
-sudo install -Dm755 target/release/legionc /usr/bin/legionc
-sudo install -Dm644 packaging/legion-power.conf /etc/legion-power.conf
-sudo install -Dm644 packaging/legion-power.service \
-                    packaging/legion-power-resume.service /etc/systemd/system/
-sudoedit /etc/legion-power.conf          # put your own values in
+cargo build --release
+sudo install -Dm755 target/release/legionc target/release/legiond -t /usr/bin/
+sudo install -Dm644 packaging/legion-center.conf /etc/legion-center.conf
+sudo install -Dm644 packaging/legiond.service /etc/systemd/system/legiond.service
+sudoedit /etc/legion-center.conf      # your own values, see below
 sudo systemctl daemon-reload
-sudo systemctl enable --now legion-power.service legion-power-resume.service
+sudo systemctl enable --now legiond.service
+journalctl -u legiond -f              # press Fn+Q and watch it follow
 ```
 
-Find your values before enabling anything:
+### Finding your values
+
+The shipped file is measured on one machine. Measure yours before enabling:
 
 ```sh
 legionc bounds                                 # what the firmware allows
 sudo legionc test --pl1 90 --pl2 120 -s 120    # try, measure, restore
 ```
 
-A setting is right when a long test stays *power* limited with room left below
-the thermal trip. If the verdict mentions temperature, come down.
+A value is right when a long test stays *power* limited with room below the
+thermal trip. If the verdict mentions temperature, come down.
 
 Measured on the reference machine (Legion Pro 5 16IRX10, i9-14900HX), worst
 case AVX2 load on all 32 threads:
@@ -114,4 +112,52 @@ case AVX2 load on all 32 threads:
 | 110 / 150 | — | — | 97 C in 4 s | thermal, aborted |
 | 135 / 195 | — | — | 97 C in 4 s | thermal, aborted |
 
-Real workloads draw less than this load does, so they run cooler than the table.
+Real workloads draw less than this load, so they run cooler than the table.
+
+## What it reads, and why each one matters
+
+| Source | What it answers |
+|---|---|
+| `intel-rapl-mmio:N` | the limit that is actually enforced |
+| `intel-rapl:N` | the limit the MSR interface reports, often locked and inactive |
+| `firmware-attributes` | the vendor's declared knobs and their safe bounds |
+| Intel DTT `power_limits` | what the platform accepts |
+| `IA32_CORE_PERF_LIMIT_REASONS` | whether power or heat is holding the CPU back |
+| `MSR_TEMPERATURE_TARGET` | where the thermal trip really is |
+| `MSR_PKG_POWER_LIMIT` bit 63 | whether firmware locked the MSR limits |
+| hwmon `coretemp`, `lenovo_wmi_other` | package temperature and fan speed |
+| `platform_profile` | the current mode, and a wake-up when it changes |
+
+Reading both RAPL families is the point. A machine can report a 140 W limit on
+the disabled MSR zone while an enabled MMIO zone holds it at 30 W, and only the
+`enabled` flag tells them apart.
+
+## Safety
+
+- Writes are clamped to the range the machine itself declares, taking the
+  stricter of the Lenovo WMI attributes and Intel DTT. Nothing in this source
+  tree carries a power number for your hardware.
+- A source that reports `min == max` is treated as fixed, not as a floor —
+  otherwise a safety check would clamp every request *up*.
+- Every write is read back, and a mismatch is reported, not hidden.
+- PL2 is never left below PL1.
+- The thermal trip point and PROCHOT are never touched.
+- Writing refuses to run on battery unless asked to.
+
+## Tested on
+
+Legion Pro 5 16IRX10 (83NN), i9-14900HX + RTX 5070 Laptop, BIOS S9CN13WW,
+kernel 7.3, CachyOS.
+
+Reports from other models are welcome — `legionc report` and `legionc bounds`
+output is exactly what a model profile is built from.
+
+## Not affiliated with Lenovo
+
+This is an independent project. It is not made, endorsed or supported by
+Lenovo. "Lenovo", "Legion", "Legion Space" and "Vantage" are trademarks of
+Lenovo, used here only to say which hardware this works with.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).

@@ -1,0 +1,16 @@
+[package]
+name = "legiond"
+description = "Applies Lenovo Legion power limits and follows the hardware mode switch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "legiond"
+path = "src/main.rs"
+
+[dependencies]
+legion-hal.workspace = true
+legion-apply.workspace = true
+libc = "0.2"

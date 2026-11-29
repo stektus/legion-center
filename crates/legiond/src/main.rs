@@ -1,0 +1,192 @@
+//! legiond — keeps CPU power limits in step with the hardware mode switch.
+//!
+//! On these laptops the vendor hotkey (Fn+Q) changes the platform profile, but
+//! on Linux nothing applies the per-mode power limits that go with it. The
+//! firmware's own boot value stays in place in every mode, which is why a
+//! Legion can sit at a third of its rated power no matter which mode is shown.
+//!
+//! This daemon closes that gap: it applies the limits for the current mode and
+//! waits on the profile file, so the hotkey takes effect at once.
+
+mod config;
+mod watch;
+
+use config::{Config, ModeLimits};
+use legion_apply::{Applier, Request};
+use legion_hal::bounds::PowerBounds;
+use legion_hal::firmware::FirmwareAttributes;
+use std::process::ExitCode;
+use watch::ProfileWatcher;
+
+const DEFAULT_CONFIG: &str = "/etc/legion-center.conf";
+/// Firmware can quietly put its own values back, so limits are re-asserted
+/// even when no mode change arrives.
+const REASSERT_EVERY_MS: i32 = 60_000;
+
+struct Options {
+    config: String,
+    once: bool,
+    dry_run: bool,
+}
+
+fn parse_options() -> Result<Options, String> {
+    let mut o = Options {
+        config: DEFAULT_CONFIG.to_string(),
+        once: false,
+        dry_run: false,
+    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--config" | "-c" => {
+                o.config = it.next().ok_or("--config needs a path")?.clone();
+            }
+            "--once" => o.once = true,
+            "--dry-run" => o.dry_run = true,
+            "-h" | "--help" => {
+                println!("legiond — apply Legion power limits and follow the mode switch");
+                println!();
+                println!("  --config PATH   default {DEFAULT_CONFIG}");
+                println!("  --once          apply for the current mode and exit");
+                println!("  --dry-run       say what would be written, write nothing");
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown option {other}")),
+        }
+    }
+    Ok(o)
+}
+
+fn apply(applier: &Applier, bounds: &PowerBounds, mode: &str, limits: ModeLimits, dry_run: bool) {
+    let plan = applier.plan(
+        Request {
+            pl1_w: Some(limits.pl1_w),
+            pl2_w: Some(limits.pl2_w),
+        },
+        bounds,
+    );
+    for note in &plan.notes {
+        eprintln!("{mode}: {note}");
+    }
+    if dry_run {
+        println!(
+            "{mode}: would set PL1 {:.0} W, PL2 {:.0} W (dry run)",
+            plan.pl1_w.unwrap_or_default(),
+            plan.pl2_w.unwrap_or_default()
+        );
+        return;
+    }
+    match applier.apply(&plan, true) {
+        Ok(after) => {
+            if legion_apply::accepted(&plan, &after) {
+                println!("{mode}: {after}");
+            } else {
+                // Worth shouting about: the limits are not what was asked for,
+                // and silently reporting success would hide exactly the kind of
+                // mismatch this project exists to catch.
+                eprintln!("{mode}: firmware did not take the values, hardware reports {after}");
+            }
+        }
+        Err(e) => eprintln!("{mode}: {e}"),
+    }
+}
+
+fn main() -> ExitCode {
+    let opts = match parse_options() {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let cfg = match Config::load(&opts.config) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("cannot read {}: {e}", opts.config);
+            return ExitCode::FAILURE;
+        }
+    };
+    for p in &cfg.problems {
+        eprintln!("{}: {p}", opts.config);
+    }
+    if cfg.modes.is_empty() {
+        eprintln!("{}: no modes configured, nothing to do", opts.config);
+        return ExitCode::FAILURE;
+    }
+
+    let applier = match Applier::new() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let bounds = PowerBounds::read(&FirmwareAttributes::read());
+
+    let mut watcher = match ProfileWatcher::open() {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("cannot watch the platform profile: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("watching {}", watcher.path.display());
+    println!("zone {}", applier.zone_id());
+
+    let mut current = watcher.current().unwrap_or_default();
+    match cfg.for_mode(&current) {
+        Some(l) => apply(&applier, &bounds, &current, l, opts.dry_run),
+        None => println!("{current}: no limits configured for this mode, leaving it alone"),
+    }
+
+    if opts.once {
+        return ExitCode::SUCCESS;
+    }
+
+    loop {
+        match watcher.wait(REASSERT_EVERY_MS) {
+            Ok(Some(mode)) => {
+                // sysfs can wake the waiter more than once for a single switch.
+                // Re-applying identical limits is harmless but makes the log
+                // read as if the mode changed twice, so skip the no-op.
+                if mode == current {
+                    if let Some(l) = cfg.for_mode(&current) {
+                        let now = applier.read();
+                        let same = matches!(now.pl1_w, Some(v) if (v - l.pl1_w).abs() < 1.0)
+                            && matches!(now.pl2_w, Some(v) if (v - l.pl2_w).abs() < 1.0);
+                        if same {
+                            continue;
+                        }
+                    }
+                } else {
+                    println!("mode changed to {mode}");
+                    current = mode;
+                }
+                match cfg.for_mode(&current) {
+                    Some(l) => apply(&applier, &bounds, &current, l, opts.dry_run),
+                    None => println!("{current}: no limits configured, leaving it alone"),
+                }
+            }
+            // Timed out: re-assert in case firmware reset the values behind us.
+            Ok(None) => {
+                if let Some(l) = cfg.for_mode(&current) {
+                    let now = applier.read();
+                    // Written with matches! rather than is_none_or to keep the
+                    // stated minimum Rust version reachable for distro packaging.
+                    let drifted = !matches!(now.pl1_w, Some(v) if (v - l.pl1_w).abs() < 1.0)
+                        || !matches!(now.pl2_w, Some(v) if (v - l.pl2_w).abs() < 1.0);
+                    if drifted {
+                        println!("{current}: limits drifted to {now}, re-applying");
+                        apply(&applier, &bounds, &current, l, opts.dry_run);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("watch failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+}
