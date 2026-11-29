@@ -85,6 +85,15 @@ A mode with no line is left exactly as firmware set it, so a half-filled file
 is harmless. Values outside what the machine declares are clamped, and the
 daemon says so in the journal instead of quietly writing something else.
 
+Keep the modes in Lenovo's order: each one allows at least as much as the one
+below it — Quiet, Balanced, Performance, then `max-power` (Extreme). Fn+Q steps
+up through them, and the firmware raises the graphics card's limit at every
+step whatever this file says; on the reference machine that is 50, 80 and
+100 W. A file that gives Performance less than Balanced is still accepted, but
+`legionc config check`, the daemon's journal and the Tune page warn about it,
+because the mode called Performance would then be the slower one for the
+processor. `custom` is your own setting and is not compared.
+
 ### Install
 
 On Arch and its derivatives, build the package:

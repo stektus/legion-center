@@ -161,7 +161,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    for p in &cfg.problems {
+    for p in cfg.problems.iter().chain(&cfg.order_warnings()) {
         eprintln!("{}: {p}", opts.config);
     }
     if cfg.modes.is_empty() {
@@ -218,7 +218,7 @@ fn main() -> ExitCode {
         if RELOAD.swap(false, Ordering::SeqCst) {
             match Config::load(&opts.config) {
                 Ok(new) => {
-                    for p in &new.problems {
+                    for p in new.problems.iter().chain(&new.order_warnings()) {
                         eprintln!("{}: {p}", opts.config);
                     }
                     println!("configuration reloaded");

@@ -1201,6 +1201,10 @@ fn config_cmd(args: &[String]) {
                 }
                 std::process::exit(1);
             }
+            // Allowed, but easy to misread: say so on both paths.
+            for w in cfg.order_warnings() {
+                eprintln!("warning: {w}");
+            }
             if cmd == "check" {
                 println!("configuration is valid for this machine");
                 return;

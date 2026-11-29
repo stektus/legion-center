@@ -133,6 +133,56 @@ impl Config {
     pub fn for_mode(&self, mode: &str) -> Option<ModeLimits> {
         self.modes.get(mode).copied()
     }
+
+    /// Where a higher mode is given less than a lower one. See
+    /// [`order_warnings`].
+    pub fn order_warnings(&self) -> Vec<String> {
+        let levels: Vec<_> = LADDER
+            .iter()
+            .map(|(mode, name)| (*name, self.for_mode(mode)))
+            .collect();
+        order_warnings(&levels)
+    }
+}
+
+/// Lenovo's modes from the lowest to the highest, with the names its own
+/// software and documentation use. Each one is meant to allow at least as much
+/// as the one before it: Fn+Q steps up through them, and the firmware itself
+/// raises the graphics card's limit at every step. `custom` is not on the
+/// ladder, it is the person's own setting.
+pub const LADDER: [(&str, &str); 4] = [
+    ("low-power", "Quiet"),
+    ("balanced", "Balanced"),
+    ("performance", "Performance"),
+    ("max-power", "Extreme"),
+];
+
+/// Warns where a mode gets a lower sustained or burst limit than a mode below
+/// it, given `(name, limits)` from the lowest mode up. A mode without limits is
+/// left to the firmware and is skipped. Such a config is allowed, it is only
+/// easy to misread: the mode called Performance would be the slower one.
+pub fn order_warnings(levels: &[(&str, Option<ModeLimits>)]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut below: Option<(&str, ModeLimits)> = None;
+    for (name, limits) in levels {
+        let Some(l) = limits else { continue };
+        if let Some((lo_name, lo)) = below {
+            if l.pl1_w < lo.pl1_w || l.pl2_w < lo.pl2_w {
+                out.push(format!(
+                    "{name} ({}/{} W) is set below {lo_name} ({}/{} W); \
+                     Lenovo's modes go up from Quiet to Performance, so here a step up would lower the processor's power",
+                    l.pl1_w, l.pl2_w, lo.pl1_w, lo.pl2_w
+                ));
+            }
+        }
+        // Compare with the highest limits seen so far, so one low mode in the
+        // middle does not hide the next one being lower than the first.
+        below = match below {
+            Some((n, lo)) if lo.pl1_w >= l.pl1_w && lo.pl2_w >= l.pl2_w => Some((n, lo)),
+            _ => Some((name, *l)),
+        };
+    }
+    out
 }
 
 #[cfg(test)]
@@ -190,6 +240,36 @@ mod tests {
         let c = Config::parse("balanced = 70\nperformance = a b\nnonsense\n");
         assert!(c.modes.is_empty());
         assert_eq!(c.problems.len(), 3);
+    }
+
+    #[test]
+    fn modes_out_of_order_are_warned_about() {
+        let fine = Config::parse(
+            "low-power = 50 60\nbalanced = 70 100\nperformance = 90 100\nmax-power = 90 100\n",
+        );
+        assert!(fine.order_warnings().is_empty());
+
+        let inverted = Config::parse(
+            "low-power = 50 60\nbalanced = 70 100\nperformance = 50 60\ncustom = 50 60\n",
+        );
+        let w = inverted.order_warnings();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("Performance (50/60 W) is set below Balanced (70/100 W)"));
+
+        // A lower burst alone is enough, and a mode left to the firmware is
+        // skipped rather than read as zero.
+        let burst = Config::parse("low-power = 50 60\nperformance = 70 55\n");
+        assert_eq!(burst.order_warnings().len(), 1);
+
+        // One low mode in the middle does not hide the next being lower than
+        // the first.
+        let dip = Config::parse("low-power = 70 100\nbalanced = 50 60\nperformance = 60 80\n");
+        assert_eq!(dip.order_warnings().len(), 2);
+
+        // custom is the person's own and never compared.
+        assert!(Config::parse("performance = 90 100\ncustom = 50 60\n")
+            .order_warnings()
+            .is_empty());
     }
 
     #[test]

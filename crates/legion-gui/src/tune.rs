@@ -12,7 +12,7 @@
 use crate::{style, Message, Outcome};
 use iced::widget::{button, column, container, row, slider, space, text};
 use iced::{Alignment, Color, Element, Length};
-use legion_config::{edit, Config, FanMode};
+use legion_config::{edit, Config, FanMode, ModeLimits};
 use legion_hal::bounds::PowerBounds;
 use legion_hal::firmware::FirmwareAttributes;
 
@@ -167,6 +167,27 @@ impl Draft {
             *pl2 = pl2.max(*pl1);
         }
         self.mark(i);
+    }
+
+    /// Where the sliders give a higher mode less than a lower one. Modes left
+    /// to the firmware are skipped, as the config check does.
+    pub fn order_warnings(&self) -> Vec<String> {
+        let levels: Vec<_> = MODES
+            .iter()
+            .enumerate()
+            .map(|(i, (_, title, _))| {
+                let (pl1, pl2) = self.limits[i];
+                let set = self.present[i] || self.touched[i];
+                (
+                    *title,
+                    set.then_some(ModeLimits {
+                        pl1_w: pl1,
+                        pl2_w: pl2,
+                    }),
+                )
+            })
+            .collect();
+        legion_config::order_warnings(&levels)
     }
 
     fn mark(&mut self, i: usize) {
@@ -509,8 +530,25 @@ pub fn view<'a>(
         .into(),
     };
 
+    let order: Element<'a, Message> = if b.power_known {
+        let w = d.order_warnings();
+        if w.is_empty() {
+            column![].into()
+        } else {
+            column(
+                w.into_iter()
+                    .map(|w| text(w).size(12).color(style::WARN).into()),
+            )
+            .spacing(4)
+            .into()
+        }
+    } else {
+        column![].into()
+    };
+
     column![
         modes,
+        order,
         fan_card(d, b),
         row![status_line, space::horizontal(), revert, apply]
             .spacing(12)
@@ -590,6 +628,22 @@ mod tests {
             Config::parse(&d.render_onto("fan = auto\n")).fan,
             FanMode::Curve(_)
         ));
+    }
+
+    #[test]
+    fn sliders_out_of_order_are_warned_about() {
+        let b = bounds();
+        let mut d = draft("low-power = 50 60\nbalanced = 70 100\nperformance = 90 100\n");
+        assert!(d.order_warnings().is_empty());
+        d.set_pl1(2, 50.0, &b);
+        let w = d.order_warnings();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].starts_with("Performance (50/100 W) is set below Balanced"),
+            "{w:?}"
+        );
+        // A mode left to the firmware is not compared.
+        assert!(draft("balanced = 70 100\n").order_warnings().is_empty());
     }
 
     #[test]
